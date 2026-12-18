@@ -5,6 +5,7 @@ import socket
 import sqlite3
 import ssl
 import sys
+import threading
 import time
 from datetime import datetime
 from decimal import Decimal as D, InvalidOperation
@@ -138,6 +139,16 @@ def history(symbol, now, cache=None):
     return bars
 
 
+def telegram_call(token, method, **fields):
+    request = Request(f"https://api.telegram.org/bot{token}/{method}",
+                      data=urlencode(fields).encode())
+    with urlopen(request, timeout=fields.get("timeout", 0) + 10) as response:
+        data = json.load(response)
+    if data.get("ok") is not True:
+        raise ValueError("Telegram rejected request")
+    return data["result"]
+
+
 def telegram_sender():
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
@@ -145,15 +156,56 @@ def telegram_sender():
         raise SystemExit("Mode Telegram memerlukan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID.")
 
     def send(message):
-        payload = urlencode({"chat_id": chat, "text": message,
-                             "disable_web_page_preview": "true"}).encode()
-        request = Request(f"https://api.telegram.org/bot{token}/sendMessage", data=payload)
-        with urlopen(request, timeout=10) as response:
-            data = json.load(response)
-        if data.get("ok") is not True:
-            raise ValueError("Telegram rejected message")
-        return data["result"]["message_id"]
+        result = telegram_call(token, "sendMessage", chat_id=chat, text=message,
+                               disable_web_page_preview="true")
+        return result["message_id"]
     return send
+
+
+def status_text(db, now):
+    lines = [f"WickWatch | {datetime.fromtimestamp(now, WITA):%d/%m %H:%M} WITA",
+             "Evaluasi terakhir (harga saat evaluasi)"]
+    for symbol in config.SYMBOLS:
+        row = db.execute("SELECT evaluated_at,code,last_price FROM decisions "
+                         "WHERE symbol=? ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()
+        if row is None:
+            lines.append(f"{symbol} | Belum ada data")
+            continue
+        stamp, code, price = row
+        stale = " | DATA LAMA" if now - stamp > STEP + 120 else ""
+        lines.append(f"{symbol} | {price or 'N/A'} | {code} | "
+                     f"{datetime.fromtimestamp(stamp, WITA):%d/%m %H:%M}{stale}")
+    return "\n".join(lines)
+
+
+def poll_status(db, token, chat, send, offset):
+    updates = telegram_call(token, "getUpdates", offset=offset, timeout=25,
+                            allowed_updates='["message"]')
+    for update in updates:
+        offset = update["update_id"] + 1
+        msg = update.get("message", {})
+        source = msg.get("chat", {})
+        now = int(time.time())
+        if (source.get("type") == "private" and str(source.get("id")) == chat
+                and str(msg.get("from", {}).get("id")) == chat
+                and msg.get("text", "").strip() == "/status"
+                and -5 <= now - msg.get("date", 0) <= 120):
+            deliver(db, f"status:{update['update_id']}", status_text(db, now), send)
+    return offset
+
+
+def listen_status(send):
+    token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
+    chat = os.environ["TELEGRAM_CHAT_ID"].strip()
+    db = sqlite3.connect("telegram.sqlite", timeout=10)
+    offset = 0
+    while True:
+        try:
+            offset = poll_status(db, token, chat, send, offset)
+        except Exception as exc:
+            # Telegram transport errors can include the bot token in the URL.
+            print("Telegram /status unavailable", type(exc).__name__, file=sys.stderr)
+            time.sleep(15)
 
 
 def database(path):
@@ -346,6 +398,8 @@ def main():
     db = database("telegram.sqlite" if args.telegram else "dry-run.sqlite")
     if args.once:
         return cycle(db, send, once=True)
+    if args.telegram and os.environ["TELEGRAM_CHAT_ID"].strip().isdecimal():
+        threading.Thread(target=listen_status, args=(send,), daemon=True).start()
     monitor(db, send)
 
 

@@ -168,6 +168,42 @@ def test_telegram_requires_credentials(monkeypatch):
         bot.telegram_sender()
 
 
+def test_private_status_only_and_dedupe(monkeypatch):
+    db = bot.database(":memory:")
+    monkeypatch.setattr(bot.time, "time", lambda: MON)
+    db.execute("INSERT INTO decisions VALUES (?,?,?,?)",
+               ("SOLUSDT", MON - 1500, "NO_SWEEP", "55.28"))
+    msg = {"text": "/status", "date": MON, "chat": {"id": 42, "type": "private"},
+           "from": {"id": 42}}
+    messages = [dict(msg, chat={"id": 15, "type": "private"}),
+                dict(msg, chat={"id": 42, "type": "group"}),
+                {**msg, "from": {"id": 12}}, dict(msg, date=MON - 121),
+                dict(msg, text="/start"), msg]
+    api = Mock(return_value=[{"update_id": i, "message": m}
+                             for i, m in enumerate(messages, 1)])
+    monkeypatch.setattr(bot, "telegram_call", api)
+    send = Mock(return_value=123)
+    for _ in range(2):
+        assert bot.poll_status(db, "mock", "42", send, 0) == 7
+    send.assert_called_once()
+    text = send.call_args.args[0]
+    assert "55.28 | NO_SWEEP" in text and "DATA LAMA" in text
+    assert text.count("Belum ada data") == 2
+    assert db.execute("SELECT id FROM deliveries").fetchall() == [("status:6",)]
+
+
+def test_dry_run_never_polls_telegram(monkeypatch):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    monkeypatch.setattr(bot.sys, "argv", ["bot.py"])
+    monkeypatch.setattr(bot, "database", Mock())
+    monkeypatch.setattr(bot, "monitor", Mock())
+    thread = Mock()
+    monkeypatch.setattr(bot.threading, "Thread", thread)
+    bot.main()
+    thread.assert_not_called()
+
+
 def test_replay(capsys):
     bot.replay("examples.json")
     first = capsys.readouterr().out
