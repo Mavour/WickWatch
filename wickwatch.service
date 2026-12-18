@@ -1,0 +1,18 @@
+[Unit]
+Description=WickWatch Monday CRT (dry-run)
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/futures/WickWatch
+ExecStart=/home/ubuntu/futures/WickWatch/.venv/bin/python -u bot.py
+Restart=on-failure
+RestartSec=15
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

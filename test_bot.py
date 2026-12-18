@@ -1,0 +1,381 @@
+from datetime import datetime
+from decimal import Decimal as D
+from unittest.mock import Mock
+from urllib.error import URLError
+from urllib.parse import parse_qs
+
+import pytest
+
+import bot
+from strategy import Bar, Quote, STEP, DAY, WEEK, evaluate
+
+MON = int(datetime.fromisoformat("2026-12-14T00:00:00+00:00").timestamp())
+TICK = D("0.01")
+
+
+def add(bars, n, high, low, close):
+    end = bars[-1].end if bars else MON - WEEK
+    for _ in range(n):
+        end += STEP
+        bars.append(Bar(end, D(high), D(low), D(close)))
+    return bars
+
+
+def setup(short=False, previous=120, delay=0):
+    bars = add([], 672, previous, 90, 100)
+    add(bars, 96, 110, 100, 105)
+    if short:
+        add(bars, 16, 111, 108, 109)
+        return add(bars, 1, 110, 109, "109.9")
+    add(bars, 16, 102, 99, 101)
+    add(bars, delay, 102, 101, 101)
+    return add(bars, 1, 101, 100, "100.1")
+
+
+def check(bars, bid="99.98", ask="100.10", now=None, age=0):
+    now = now or bars[-1].end
+    return evaluate("SOLUSDT", now, bars, Quote(D(bid), D(ask), now - age), TICK)
+
+
+def test_long_short_and_quote_side():
+    long = check(setup())
+    assert long.code == "LONG" and "SL: 98.99" in long.message and "8.49R" in long.message
+    short = check(setup(True), "109.90", "110.01")
+    assert short.code == "SHORT" and "SL: 111.01" in short.message
+    assert check(setup(), "100.10", "100.31").code == "OUT_OF_BAND"
+    assert check(setup(True), "109.66", "109.90").code == "OUT_OF_BAND"
+
+
+def test_lock_and_local_monday():
+    bars = setup()
+    assert check(bars, now=MON + 3600).code == "MONDAY_WITA"
+    assert check(bars, now=MON + DAY - 1).code == "RANGE_UNLOCKED"
+    assert check(bars, now=MON + DAY).levels.mid == 105
+    add(bars, 1344 - len(bars), 104, 101, 102)
+    assert check(bars, now=MON + WEEK - 8 * 3600).code == "MONDAY_WITA"
+
+
+def test_live_and_incomplete_4h():
+    bars = setup()
+    end = bars[-1].end
+    assert check(bars, now=end - 1).code == "WAIT_RETEST"
+    assert check(bars, now=end - STEP - 1).code == "WAIT_RECLAIM"
+    assert check(add(bars, 1, 110, 90, 100), now=end + 10).code == "LONG"
+
+
+def test_windows_and_first_retest():
+    assert check(setup(delay=31)).code == "LONG"
+    assert check(setup(delay=32)).code == "RETEST_LATE"
+    bars = add(setup(), 5, 101, 100, "100.1")
+    assert check(bars).code == "LONG"
+    assert check(bars, now=bars[-1].end + 1).code == "RETEST_EXPIRED"
+    bars = add(setup()[:768], 96, 101, 99, 99)
+    assert check(add(bars, 16, 102, 99, 101)).code == "RECLAIM_LATE"
+
+
+def test_tp1_and_invalidation():
+    assert check(add(setup(), 1, 105, 100, 101)).code == "TP1_TOUCHED"
+    assert check(add(setup(), 1, 101, 99, 99)).code == "LOST_BOUNDARY"
+    bars = setup()
+    bars[-2] = bars[-2]._replace(low=D(94))
+    assert check(bars).code == "LOW_RR"
+    bars[-2] = bars[-2]._replace(high=D(111))
+    assert check(bars).code == "AMBIGUOUS"
+
+
+def test_weekly_rejection_and_recovery():
+    bars = setup(previous=102)
+    assert check(bars).code == "WEEKLY_REJECTION"
+    bars[-2] = bars[-2]._replace(high=D(104), close=D(103))
+    assert check(bars).code == "LONG"
+
+
+def test_gap_and_old_book():
+    bars = setup()
+    assert check(bars, age=61).code == "STALE_QUOTE"
+    assert check(bars[:-1], now=bars[-1].end).code == "DATA_GAP"
+    del bars[300]
+    assert check(bars).code == "DATA_GAP"
+
+
+def test_restart_telegram(monkeypatch, tmp_path):
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock-only")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "123")
+    transport = Mock()
+    transport.return_value.__enter__ = Mock(return_value=Mock(
+        read=Mock(return_value=b'{"ok":true,"result":{"message_id":42}}')))
+    transport.return_value.__exit__ = Mock(return_value=False)
+    monkeypatch.setattr(bot, "urlopen", transport)
+    for expected in ("LONG", "DUPLICATE"):
+        db = bot.database(tmp_path / "state.sqlite")
+        bars = setup()
+        assert bot.record(db, "SOLUSDT", bars[-1].end, check(bars), "100", bot.telegram_sender()) == expected
+        assert db.execute("SELECT status,message_id FROM deliveries").fetchone() == ("SENT", "42")
+        db.close()
+    transport.assert_called_once()
+    assert parse_qs(transport.call_args.args[0].data.decode())["chat_id"] == ["123"]
+
+
+def test_uncertain_delivery(capsys):
+    db = bot.database(":memory:")
+    send = Mock(side_effect=TimeoutError("secret-test-token"))
+    assert bot.deliver(db, "key", "text", send) == "UNKNOWN"
+    assert bot.deliver(db, "key", "text", send) == "DUPLICATE"
+    assert "secret-test-token" not in capsys.readouterr().err
+    send.assert_called_once()
+
+
+def test_full_cycle_gap_recovery_summary(monkeypatch):
+    bars = setup()
+    end = bars[-1].end
+    # A fresh Binance quote can appear one second ahead of the local clock.
+    monkeypatch.setattr(bot.time, "time", lambda: end - 1)
+    gap = True
+
+    def market(path, **params):
+        if path == "v1/exchangeInfo":
+            return {"symbols": [dict(symbol=s, contractType="PERPETUAL", status="TRADING",
+                                     filters=[dict(filterType="PRICE_FILTER", tickSize="0.01")])
+                                for s in bot.config.SYMBOLS]}
+        if path == "v1/time":
+            return {"serverTime": end * 1000}
+        if path == "v1/klines":
+            return [[(b.end - STEP)*1000, 0, b.high, b.low, b.close, 0, b.end*1000-1]
+                    for b in bars[int(gap):]
+                    if params["startTime"] <= (b.end-STEP)*1000 <= params["endTime"]]
+        if path == "v2/ticker/price":
+            return dict(price="100.12", time=end*1000)
+        assert path == "v1/ticker/bookTicker"
+        return dict(askPrice="100.10", bidPrice="100.09", time=end*1000)
+
+    monkeypatch.setattr(bot, "market", market)
+    db = bot.database(":memory:")
+    send = Mock(return_value=42)
+    bot.cycle(db, send)
+    send.assert_not_called()
+    gap = False
+    bot.cycle(db, send)
+    assert send.call_count == 3
+    bot.cycle(db, send, summary=True)
+    bot.cycle(db, send, summary=True)
+    assert send.call_count == 4
+    assert send.call_args.args[0].count("100.12") == 3
+
+
+def test_telegram_requires_credentials(monkeypatch):
+    monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
+    with pytest.raises(SystemExit):
+        bot.telegram_sender()
+
+
+def test_replay(capsys):
+    bot.replay("examples.json")
+    first = capsys.readouterr().out
+    bot.replay("examples.json")
+    assert first == capsys.readouterr().out
+    assert all(word in first for word in ("LONG", "SHORT", "SKIP"))
+
+
+def test_summary_wita():
+    due = MON + 3600 + 25 * 60
+    assert not bot.summary_due(due - 1, None)
+    assert bot.summary_due(due, None)
+    assert not bot.summary_due(due + 60, None)
+    assert not bot.summary_due(due, datetime.fromtimestamp(due, bot.WITA).date())
+
+
+def test_pagination(monkeypatch):
+    now = MON + DAY * 5
+    calls = []
+
+    def page(path, **params):
+        calls.append(params)
+        return [[t, 0, "110", "100", "105", 0, t + STEP * 1000 - 1]
+                for t in range(params["startTime"], params["endTime"] + 1, STEP * 1000)]
+
+    monkeypatch.setattr(bot, "market", page)
+    bars = bot.history("METUSDT", now + 25)
+    assert len(calls) == 2
+    assert check(bars, now=now + 25).code == "NO_SWEEP"
+
+
+def test_tp1_at_confirmation_close():
+    bars = setup()
+    bars[-2] = Bar(bars[-2].end, D(106), D(99), D(105))
+    assert check(bars).code == "TP1_TOUCHED"
+
+
+def test_binance_primary_dns_verifies_original_host(monkeypatch):
+    from unittest.mock import MagicMock
+
+    dns = MagicMock()
+    dns.__enter__.return_value.read.return_value = (
+        b'{"Status":0,"Answer":[{"type":1,"data":"1.1.1.1","TTL":30}]}')
+    http = Mock(return_value=dns)
+    monkeypatch.setattr(bot, "_dns_cache", None)
+    monkeypatch.setattr(bot, "urlopen", http)
+    tcp = MagicMock()
+    monkeypatch.setattr(bot.socket, "create_connection", tcp)
+    context = bot.ssl.create_default_context()
+    assert context.check_hostname and context.verify_mode == bot.ssl.CERT_REQUIRED
+    monkeypatch.setattr(bot.ssl, "create_default_context", lambda: context)
+    handshake = Mock(side_effect=bot.ssl.SSLCertVerificationError("bad cert"))
+    monkeypatch.setattr(context, "wrap_socket", handshake)
+    with pytest.raises(bot.ssl.SSLCertVerificationError):
+        bot.market("v1/time")
+    handshake.assert_called_once_with(tcp.return_value.__enter__.return_value,
+                                      server_hostname="fapi.binance.com")
+    http.assert_called_once()
+    assert http.call_args.args[0].full_url == "https://dns.google/resolve?name=fapi.binance.com&type=A"
+
+
+def test_primary_dns_cache_and_expiry(monkeypatch):
+    monkeypatch.setattr(bot, "_dns_cache", None)
+    clock = Mock(return_value=10)
+    monkeypatch.setattr(bot.time, "monotonic", clock)
+    resolve = Mock(side_effect=[(["1.1.1.1"], 20), (["8.8.8.8"], 30)])
+    monkeypatch.setattr(bot, "resolve_binance", resolve)
+    get = Mock()
+    monkeypatch.setattr(bot, "resolved_get", get)
+    for clock.return_value in (10, 19, 20):
+        bot.market("v1/time")
+    assert [c.args[0] for c in resolve.call_args_list] == ["dns.google/resolve"] * 2
+    assert [c.args[0] for c in get.call_args_list] == ["1.1.1.1", "1.1.1.1", "8.8.8.8"]
+
+
+def test_secondary_dns_only_after_resolution_failure(monkeypatch):
+    monkeypatch.setattr(bot, "_dns_cache", None)
+    resolve = Mock(side_effect=[TimeoutError(), (["1.1.1.1"], 20)])
+    monkeypatch.setattr(bot, "resolve_binance", resolve)
+    monkeypatch.setattr(bot, "resolved_get", Mock(return_value={"serverTime": 123}))
+    assert bot.market("v1/time") == {"serverTime": 123}
+    assert [c.args[0] for c in resolve.call_args_list] == [
+        "dns.google/resolve", "cloudflare-dns.com/dns-query"]
+
+
+def test_no_dns_retry_on_untrusted_issuer(monkeypatch):
+    error = bot.ssl.SSLCertVerificationError()
+    error.verify_code = 20
+    http = Mock(side_effect=URLError(error))
+    monkeypatch.setattr(bot, "_dns_cache", None)
+    monkeypatch.setattr(bot, "urlopen", http)
+    with pytest.raises(URLError):
+        bot.market("v1/time")
+    http.assert_called_once()
+
+
+def test_reset_tries_next_address(monkeypatch):
+    monkeypatch.setattr(bot, "_dns_cache", (["1.1.1.1", "8.8.8.8"], bot.time.monotonic() + 10))
+    get = Mock(side_effect=[ConnectionResetError(), {"serverTime": 123}])
+    monkeypatch.setattr(bot, "resolved_get", get)
+    assert bot.market("v1/time") == {"serverTime": 123}
+    assert [call.args[0] for call in get.call_args_list] == ["1.1.1.1", "8.8.8.8"]
+
+
+def test_incremental_gap_and_week_rollover(monkeypatch):
+    cache, limits = {}, []
+    gap = False
+
+    def klines(path, **p):
+        limits.append(p["limit"])
+        rows = [[t, 0, "110", "100", "105", 0, t + STEP * 1000 - 1]
+                for t in range(p["startTime"], p["endTime"] + 1, STEP * 1000)]
+        return rows[1:] if gap else rows
+
+    monkeypatch.setattr(bot, "market", klines)
+    end = MON + WEEK - 5 * STEP
+    assert len(bot.history("SOLUSDT", end, cache)) == 1339
+    assert limits == [1000, 339]
+    assert len(bot.history("SOLUSDT", end + STEP, cache)) == 1340
+    assert limits[-1] == 2
+    gap = True
+    partial = bot.history("SOLUSDT", end + 3 * STEP, cache)
+    assert check(partial, now=end + 3 * STEP).code == "DATA_GAP"
+    assert not cache
+    gap = False
+    assert len(bot.history("SOLUSDT", end + 3 * STEP, cache)) == 1342
+    assert limits[-2:] == [1000, 342]
+    assert len(bot.history("SOLUSDT", MON + WEEK, cache)) == 672
+    assert limits[-1] == 672
+
+
+def test_cached_decisions_match_full_reload(monkeypatch):
+    bars = add(setup(), 8, 101, 100, "100.1")
+    cache = {}
+
+    def market(path, **params):
+        return [[(b.end - STEP)*1000, 0, b.high, b.low, b.close, 0, b.end*1000-1]
+                for b in bars if params["startTime"] <= (b.end-STEP)*1000 <= params["endTime"]]
+
+    monkeypatch.setattr(bot, "market", market)
+    codes = []
+    for bar in bars[-10:]:
+        cached = bot.history("SOLUSDT", bar.end, cache)
+        full = bot.history("SOLUSDT", bar.end)
+        assert cached == full
+        assert check(cached) == check(full)
+        codes.append(check(cached).code)
+    assert {"WAIT_RETEST", "LONG", "RETEST_EXPIRED"} <= set(codes)
+
+
+def test_backoff_and_rate_limit(monkeypatch):
+    clock = Mock(return_value=10)
+    monkeypatch.setattr(bot.time, "monotonic", clock)
+    monkeypatch.setattr(bot, "_resume_at", 0)
+    monkeypatch.setattr(bot, "_dns_cache", (["1.1.1.1"], 100))
+    sleep = Mock()
+    monkeypatch.setattr(bot.time, "sleep", sleep)
+    get = Mock(side_effect=[bot.TemporaryServerError(), TimeoutError(), {}, {}])
+    monkeypatch.setattr(bot, "resolved_get", get)
+    assert bot.market("v1/time") == {}
+    assert [call.args[0] for call in sleep.call_args_list] == [0.5, 1]
+    with pytest.raises(bot.HTTPException):
+        bot.check_status(Mock(status=429, getheader=Mock(return_value="45")))
+    clock.return_value = 54
+    with pytest.raises(bot.HTTPException):
+        bot.market("v1/time")
+    assert get.call_count == 3
+    clock.return_value = 55
+    assert bot.market("v1/time") == {}
+
+
+def test_monitor_recovers_only_failed_symbols(monkeypatch):
+    start = MON + DAY + 6
+    clock = [start]
+    monkeypatch.setattr(bot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(bot.time, "monotonic", lambda: clock[0])
+
+    def advance(seconds):
+        clock[0] += seconds
+
+    monkeypatch.setattr(bot.time, "sleep", advance)
+    run = Mock(side_effect=[bot.sqlite3.OperationalError("locked"), ["SOLUSDT"],
+                            ["SOLUSDT"], ["SOLUSDT"], KeyboardInterrupt()])
+    monkeypatch.setattr(bot, "cycle", run)
+    with pytest.raises(KeyboardInterrupt):
+        bot.monitor(None, print)
+    assert [c.kwargs["symbols"] for c in run.call_args_list] == [
+        bot.config.SYMBOLS, bot.config.SYMBOLS, ["SOLUSDT"], ["SOLUSDT"], bot.config.SYMBOLS]
+    assert clock[0] == start + STEP
+
+
+def test_month_of_scheduling(monkeypatch):
+    clock = [MON]
+    closes, summaries = [], []
+
+    def advance(seconds):
+        clock[0] += seconds
+        if clock[0] >= MON + 30 * DAY:
+            raise KeyboardInterrupt
+
+    def run(db, send, summary=False, **kwargs):
+        (summaries if summary else closes).append(clock[0])
+        return []
+
+    monkeypatch.setattr(bot.time, "time", lambda: clock[0])
+    monkeypatch.setattr(bot.time, "sleep", advance)
+    monkeypatch.setattr(bot, "cycle", run)
+    with pytest.raises(KeyboardInterrupt):
+        bot.monitor(None, print)
+    assert closes == list(range(MON + 6, MON + 30 * DAY, STEP))
+    assert summaries == list(range(MON + 85 * 60, MON + 30 * DAY, DAY))

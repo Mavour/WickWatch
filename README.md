@@ -1,0 +1,121 @@
+# Monday CRT · Binance USDⓈ-M
+
+Bot alert-only untuk METUSDT, HYPEUSDT, SOLUSDT. Python 3.11+ dengan pustaka standar, SQLite lokal, pytest untuk tes. Tidak ada AI, API key Binance, akses akun, order, atau pengaturan leverage.
+
+## VPS Ubuntu dengan systemd
+
+Contoh untuk user `ubuntu` dan folder `/home/ubuntu/futures/WickWatch`. Gunakan Python 3.11+ dan jam sistem yang sinkron. Tidak perlu mengubah zona waktu VPS. Jika repo privat, gunakan URL SSH dengan kunci baca yang sudah terdaftar di GitHub.
+
+```bash
+sudo apt update
+sudo apt install -y git python3 python3-venv ca-certificates sqlite3
+python3 --version
+timedatectl show -p NTPSynchronized
+mkdir -p ~/futures
+cd ~/futures
+git clone https://github.com/Mavour/WickWatch.git WickWatch
+cd WickWatch
+python3 -m venv .venv
+.venv/bin/python -m pip install pytest
+.venv/bin/python -m pytest -q
+.venv/bin/python bot.py --once
+```
+
+Jika sudah pernah clone, masuk ke direktori repo dan gunakan `git pull --ff-only`. Pastikan tes lulus dan dry-run menampilkan hasil ketiga aset tanpa error data sebelum mengaktifkan layanan. Jika lokasi atau user berbeda, sesuaikan User, WorkingDirectory dan ExecStart di file unit.
+
+```bash
+sudo install -m 0644 wickwatch.service /etc/systemd/system/wickwatch.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now wickwatch
+sudo systemctl status wickwatch --no-pager
+sudo journalctl -u wickwatch -n 30 --no-pager
+```
+
+Unit ini hanya dry-run, aktif setelah reboot dan restart jika proses gagal. Jangan menjalankan proses kedua secara manual saat layanan aktif. Log bisa sepi saat SKIP. Untuk melihat keputusan terakhir dari direktori repo, jalankan
+
+```bash
+sqlite3 -readonly -header -column dry-run.sqlite "SELECT datetime(evaluated_at,'unixepoch','+8 hours') AS WITA,symbol,code,last_price FROM decisions ORDER BY rowid DESC LIMIT 12;"
+```
+
+Untuk memperbarui kode, gunakan `git pull --ff-only && .venv/bin/python -m pytest -q && sudo systemctl restart wickwatch`. Untuk menghentikan layanan sekaligus menonaktifkan autostart, gunakan `sudo systemctl disable --now wickwatch`. Pertahankan file SQLite saat memperbarui.
+
+## Menjalankan di PowerShell
+
+Dari direktori repo, gunakan Python yang sudah terpasang.
+
+```powershell
+python -m venv .venv
+.\.venv\Scripts\python.exe -m pip install pytest
+.\.venv\Scripts\python.exe -m pytest -q
+.\.venv\Scripts\python.exe bot.py --replay examples.json
+.\.venv\Scripts\python.exe bot.py --once
+.\.venv\Scripts\python.exe bot.py
+```
+
+Jika alias Python Windows tidak aktif, gunakan `uv venv .venv` dan `uv pip install pytest` untuk dua langkah pertama. Di Linux/macOS gunakan `.venv/bin/python`.
+
+- Replay sepenuhnya offline, tanpa database atau Telegram. Setiap objek JSON merupakan snapshot terpisah. `start` adalah waktu buka Senin UTC minggu sebelumnya dengan offset eksplisit. Setiap baris `bars` berisi [jumlah pengulangan, high, low, close] untuk interval 15m berurutan. Quote dianggap segar saat penutupan terakhir. Pakai string untuk harga. Gunakan tick dan quote historis yang benar untuk replay pasar. Kline saja tidak menyediakan bid/ask historis.
+- `--once` mengevaluasi sekali dan mencetak alasan SKIP. Tanpa opsi, proses tetap berjalan dalam dry-run. Terminal menampilkan alert actionable satu kali dan ringkasan harian. Gangguan koneksi masuk stderr. Hentikan dengan Ctrl+C.
+- Jalankan dari direktori yang sama dengan database persisten. Dry-run memakai `dry-run.sqlite`, Telegram memakai `telegram.sqlite`. Menghapus atau mengganti database menghilangkan riwayat dedupe.
+
+## Telegram opsional
+
+Hanya jalankan perintah berikut jika memang ingin mengirim pesan nyata. Masukkan token melalui prompt tersembunyi agar nilainya tidak masuk riwayat perintah. `.env.example` hanya contoh nama variabel. Bot tidak membaca file .env.
+
+```powershell
+$env:TELEGRAM_BOT_TOKEN = [System.Net.NetworkCredential]::new('', (Read-Host 'Token bot' -AsSecureString)).Password
+$env:TELEGRAM_CHAT_ID = Read-Host 'Chat ID'
+.\.venv\Scripts\python.exe bot.py --telegram
+```
+
+Tanpa flag tersebut, kredensial di environment diabaikan. Jika flag dipakai dan salah satu variabel kosong, proses berhenti. Jangan simpan token di repo. Tes memakai mock pengiriman.
+
+## Keputusan dan waktu
+
+Parameter ada di `config.py`. Fungsi `evaluate` menerima waktu eksplisit, bar, quote, tick dan simbol. Untuk input dan konfigurasi yang sama hasilnya sama. SQLite menerapkan batas pengiriman setelah evaluasi.
+
+1. Saat mulai dan saat tanggal UTC berubah, bot mengambil seluruh jendela dari awal minggu UTC sebelumnya sampai bar terakhir yang selesai. Setiap penutupan 15m (jeda 6 detik), bot memuat ulang bar terakhir di cache dan semua bar baru. Cache di RAM hanya menyimpan riwayat lengkap per aset. Gap membatalkan cache dan memicu pemuatan penuh pada percobaan berikutnya. Koreksi bursa pada bar yang lebih lama baru terbaca saat pemuatan penuh. Setelah restart hanya kondisi terbaru yang dievaluasi. Candle hidup dibuang. Jam komputer harus sinkron dengan server dalam 5 detik. Quote lebih tua dari 60 detik atau dari masa depan diblokir.
+2. Agregasi 96 bar membentuk Senin UTC, 672 bar membentuk minggu sebelumnya, dan 16 bar membentuk 4H UTC. Senin WITA selalu diblokir. Range terkunci Selasa 08.00 WITA. Perubahan level tersimpan menyebabkan RANGE_CHANGED.
+3. Sweep dimulai saat close 15m pertama yang low/high-nya melampaui batas. Ekstrem diperbarui sampai close 4H pertama yang benar-benar di dalam range, maksimal 24 jam. Jika dua sisi valid bersamaan, AMBIGUOUS. Konfirmasi terbaru menggantikan yang lama. Pembatalan sendiri tidak memicu arah lain.
+4. Retest pertama setelah reclaim harus bersinggungan dengan zona ±0,3% dan close di dalam range dalam 8 jam. Umur dihitung dari close retest sampai detik evaluasi, maksimal 75 menit. Retest berikutnya tidak memperpanjang masa berlaku konfirmasi yang sama. Close reclaim yang sudah mencapai TP1, sentuhan TP1 pada bar tertutup berikutnya, atau close di luar batas setelah retest membatalkan setup. Pergerakan intrabar yang belum tutup tidak dinilai.
+5. LONG memakai ask, SHORT memakai bid. Ujung band 0,3% dibulatkan ke arah batas Senin sesuai PRICE_FILTER.tickSize. SL satu tick di luar ekstrem. TP1 midpoint matematis (bisa setengah tick), TP2 batas lawan. R bruto = jarak tengah band ke TP2 dibagi jarak tengah band ke SL, minimal 2 tanpa biaya, funding atau slippage. Band harus berakhir sebelum TP1.
+6. Untuk level minggu lalu di antara quote entry dan TP1, cek 4H lengkap sejak Senin UTC. LONG ditolak bila bar menyentuh level lalu close di bawahnya, sampai close di atasnya. SHORT berlaku simetris. Tidak ada pemicu jam NY.
+7. Ringkasan berjalan sekali pada menit 09.25 WITA bila proses aktif. Harga terakhir berasal dari ticker, N/A jika gagal atau basi. Evaluasi ringkasan tidak mengirim entry. SUMMARY_ONLY berarti setup valid saat ringkasan tanpa riwayat alert. Tidak ada pengiriman susulan untuk hari yang terlewat.
+
+## Audit dan kegagalan
+
+`ranges` menyimpan high, low, midpoint dan dua level minggu lalu. `decisions` menyimpan waktu Unix detik, simbol, kode dan harga (close 15m saat evaluasi biasa, ticker saat ringkasan). Contoh pemeriksaan dengan SQLite:
+
+```sql
+SELECT datetime(evaluated_at,'unixepoch','+8 hours') AS wita, symbol, code, last_price
+FROM decisions ORDER BY rowid DESC LIMIT 12;
+SELECT id, status, message_id FROM deliveries;
+```
+
+ID unik berupa simbol dan awal minggu UTC, tanpa arah, atau tanggal lokal untuk ringkasan. Bot menyimpan PENDING sebelum I/O lalu SENT dengan message_id, DRY_RUN atau UNKNOWN. Setelah crash atau timeout status PENDING/UNKNOWN tetap memblokir pengiriman ulang. Pesan bisa tidak sampai. Periksa chat dan database secara manual. DUPLICATE berarti ID sudah dipakai.
+
+DATA_ERROR, DATA_GAP, BAD_DATA, CLOCK_SKEW dan STALE_QUOTE memblokir entry. Umur quote dihitung terhadap waktu server Binance setelah quote diterima.
+
+Bot mencari alamat IPv4 publik fapi.binance.com langsung lewat Google DNS-over-HTTPS. Jika resolusi gagal, bot mencoba Cloudflare DNS-over-HTTPS. Kegagalan verifikasi sertifikat menghentikan permintaan. Resolver hanya menerima kueri DNS untuk nama host. Windows tetap menangani resolusi nama resolver. Cache alamat Binance mengikuti TTL hingga 60 detik.
+
+Koneksi Binance tetap memeriksa rantai sertifikat dan nama fapi.binance.com, dengan nama yang sama untuk SNI dan Host. Untuk koneksi terputus, timeout atau HTTP 5xx sementara, bot mencoba hingga tiga kali per GET dengan jeda 0,5 dan 1 detik. HTTP 418, 429 dan 503 dengan Retry-After menghentikan request sementara. Bot mengikuti Retry-After dalam detik. Jika tidak tersedia, jeda untuk 418 adalah 15 menit dan untuk 429 adalah 60 detik. Jeda ini berlaku selama proses berjalan. Pengaturan DNS sistem dan jalur Telegram tidak berubah.
+
+## Operasi berkelanjutan
+
+Dalam mode kontinu, hanya aset dengan kegagalan data sementara yang diulang setelah 30 detik lalu 90 detik, selama masih dalam slot 15m yang sama. Pembatasan request dapat memperpanjang jeda. Setiap percobaan mencatat keputusan dan memakai quote baru. SKIP strategi dan RANGE_CHANGED tidak memicu pengulangan. Jika SQLite terkunci saat siklus berlangsung, bot menunggu 15 detik lalu mencoba lagi. Pengiriman Telegram yang statusnya tidak pasti tetap tidak diulang.
+
+Pantau stderr dan tabel decisions. Jika RANGE_CHANGED berulang, bandingkan level tersimpan dengan data Binance sebelum bertindak. Pastikan direktori kerja tetap sama, SQLite dapat ditulis dan ruang disk cukup. Bot tidak memasang layanan sistem atau menyalakan diri setelah komputer reboot. Jalankan kembali perintah mode kontinu setelah reboot. Simulasi jadwal di pytest menggunakan waktu virtual.
+
+## Contoh replay sintetis
+
+Angka berikut hanya untuk pengujian. Output dipersingkat.
+
+```text
+[SOLUSDT] LONG | Monday CRT | 2026-12-15 12:15:00 WITA
+Entry: 100 - 100.30 | SL: 98.99 | TP1: 105 | TP2: 110 | R:R bruto ke TP2: 8.49R
+[HYPEUSDT] SHORT | Monday CRT | 2026-12-15 12:15:00 WITA
+Entry: 109.67 - 110 | SL: 111.01 | TP1: 105 | TP2: 100 | R:R bruto ke TP2: 8.37R
+METUSDT SKIP | OUT_OF_BAND
+```
+
+Integrasi memakai [Binance USDⓈ-M](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/) pada host fapi.binance.com dengan GET publik untuk time, exchangeInfo, klines, bookTicker dan ticker/price. Pengiriman opsional memakai [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage).

@@ -1,0 +1,150 @@
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal as D, ROUND_FLOOR, ROUND_CEILING
+from typing import NamedTuple
+
+import config as cfg
+
+WITA = timezone(timedelta(hours=8))
+STEP, DAY = 900, 86400
+WEEK = DAY * 7
+
+
+class Bar(NamedTuple):
+    end: int  # exclusive UTC, seconds
+    high: D
+    low: D
+    close: D
+
+
+class Quote(NamedTuple):
+    bid: D
+    ask: D
+    time: int
+
+
+class Levels(NamedTuple):
+    low: D
+    high: D
+    mid: D
+    previous_low: D
+    previous_high: D
+
+
+class Decision(NamedTuple):
+    code: str
+    levels: Levels | None = None
+    message: str = ""
+
+
+def monday(now):
+    return (now + 3 * DAY) // WEEK * WEEK - 3 * DAY
+
+
+def aggregate(bars):
+    return Bar(bars[-1].end, max(b.high for b in bars),
+               min(b.low for b in bars), bars[-1].close)
+
+
+def latest_reclaim(bars, levels):
+    # Track each excursion from its first breach until a full 4H close inside.
+    pending = {}
+    latest = None
+    reason = "NO_SWEEP"
+    for b in bars:
+        for side, price, edge in ((1, b.low, levels.low), (-1, b.high, levels.high)):
+            if side * (price - edge) < 0:
+                start, extreme = pending.get(side, (b.end, price))
+                pending[side] = start, min(extreme, price, key=lambda p: side * p)
+                reason = "WAIT_RECLAIM"
+        if b.end % 14400 or not levels.low < b.close < levels.high or not pending:
+            continue
+        valid = [(side, extreme, b.end) for side, (start, extreme) in pending.items()
+                 if b.end - start <= cfg.RECLAIM_SECONDS]
+        latest = valid[0] if len(valid) == 1 else None
+        reason = "AMBIGUOUS" if valid else "RECLAIM_LATE"
+        pending.clear()
+    return latest, reason
+
+
+def rejected(bars, level, side):
+    blocked = False
+    for i in range(0, len(bars) - 15, 16):
+        b = aggregate(bars[i:i + 16])
+        if side * (b.close - level) > 0:
+            blocked = False
+        elif b.low <= level <= b.high and side * (b.close - level) < 0:
+            blocked = True
+    return blocked
+
+
+def evaluate(symbol, now, candles, quote, tick):
+    local = datetime.fromtimestamp(now, WITA)
+    week = monday(now)
+    bars = [b for b in candles if b.end <= now]
+    if [b.end for b in bars] != list(range(week - WEEK + STEP, now + 1, STEP)):
+        return Decision("DATA_GAP")
+    if any(not 0 < b.low <= b.close <= b.high for b in bars) or tick <= 0:
+        return Decision("BAD_DATA")
+    if local.weekday() == 0:
+        return Decision("MONDAY_WITA")
+    if now < week + DAY:
+        return Decision("RANGE_UNLOCKED")
+    previous, mon = aggregate(bars[:672]), aggregate(bars[672:768])
+    levels = Levels(mon.low, mon.high, (mon.high + mon.low) / 2, previous.low, previous.high)
+
+    def skip(code):
+        return Decision(code, levels)
+
+    if not 0 <= now - quote.time <= cfg.QUOTE_MAX_SECONDS:
+        return skip("STALE_QUOTE")
+    if not 0 < quote.bid <= quote.ask or mon.high <= mon.low:
+        return skip("BAD_DATA")
+    setup, reason = latest_reclaim(bars[768:], levels)
+    if not setup:
+        return skip(reason)
+    side, extreme, confirmed = setup
+    long = side == 1
+    edge, target, price = (mon.low, mon.high, quote.ask) if long else (mon.high, mon.low, quote.bid)
+    width = edge * D(cfg.BAND)
+    after = [b for b in bars if b.end > confirmed]
+    reclaim_close = bars[len(bars) - len(after) - 1].close
+    if side * (reclaim_close - levels.mid) >= 0 or any(
+            b.high >= levels.mid if long else b.low <= levels.mid for b in after):
+        return skip("TP1_TOUCHED")
+    retest = next((b for b in after if b.low <= edge + width and b.high >= edge - width
+                   and mon.low < b.close < mon.high), None)
+    if (retest.end if retest else now) - confirmed > cfg.RETEST_SECONDS:
+        return skip("RETEST_LATE")
+    if not retest:
+        return skip("WAIT_RETEST")
+    if any(side * (b.close - edge) < 0 for b in after if b.end > retest.end):
+        return skip("LOST_BOUNDARY")
+    if now - retest.end > cfg.ENTRY_SECONDS:
+        return skip("RETEST_EXPIRED")
+    rounding = ROUND_FLOOR if long else ROUND_CEILING
+    inner = ((edge + side * width) / tick).to_integral_value(rounding=rounding) * tick
+    lo, hi = sorted((inner, edge))
+    if not lo <= price <= hi:
+        return skip("OUT_OF_BAND")
+    stop = (extreme / tick).to_integral_value(rounding=rounding) * tick - side * tick
+    entry = (lo + hi) / 2
+    risk, reward = side * (entry - stop), side * (target - entry)
+    if risk <= 0 or reward < cfg.MIN_R * risk or side * (levels.mid - inner) <= 0:
+        return skip("LOW_RR")
+    for level in (previous.low, previous.high):
+        if side * (level - price) > 0 and side * (levels.mid - level) > 0:
+            if rejected(bars[672:], level, side):
+                return skip("WEEKLY_REJECTION")
+    direction = "LONG" if long else "SHORT"
+    expiry = datetime.fromtimestamp(retest.end + cfg.ENTRY_SECONDS, WITA)
+    message = (
+        f"[{symbol}] {direction} | Monday CRT | {local:%Y-%m-%d %H:%M:%S} WITA\n"
+        f"Entry: {lo:f} - {hi:f} | SL: {stop:f} | TP1: {levels.mid:f} | TP2: {target:f} "
+        f"| R:R bruto ke TP2: {reward / risk:.2f}R\n"
+        f"Alasan: sweep {extreme:f}, reclaim 4H dan retest 15m di {edge:f} "
+        f"| Batal sebelum entry jika: quote keluar band, TP1 tersentuh, "
+        f"close 15m {'di bawah' if long else 'di atas'} {edge:f}, "
+        f"atau lewat {expiry:%d/%m %H:%M} WITA "
+        f"| Link chart Binance: https://www.binance.com/en/futures/{symbol}"
+    )
+    return Decision(direction, levels, message)
