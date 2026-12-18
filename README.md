@@ -18,16 +18,15 @@ cd WickWatch
 python3 -m venv .venv
 .venv/bin/python -m pip install pytest
 .venv/bin/python -m pytest -q
-.venv/bin/python bot.py --once
 ```
 
-Jika sudah pernah clone, masuk ke direktori repo dan gunakan `git pull --ff-only`. Pastikan tes lulus dan dry-run menampilkan hasil ketiga aset tanpa error data sebelum mengaktifkan layanan.
+Jika sudah pernah clone, masuk ke direktori repo dan gunakan `git pull --ff-only`.
 
 ### PM2 dan Telegram
 
 Pilih satu pengelola proses. Jika unit wickwatch.service sudah terpasang, hentikan dengan `sudo systemctl disable --now wickwatch`. Jika PM2 belum tersedia dan Node.js serta npm sudah terpasang, jalankan `npm install -g pm2`. Jalankan PM2 sebagai user ubuntu.
 
-Untuk dry-run saja gunakan `pm2 start run-pm2.sh --name wickwatch --interpreter bash`. Jika beralih dari dry-run PM2 ke Telegram, jalankan `pm2 delete wickwatch` dahulu. Untuk mengaktifkan pengiriman nyata, buka chat pribadi bot dan tekan Start, lalu siapkan kredensial di VPS.
+Launcher PM2 langsung mengaktifkan Telegram. Buka chat pribadi bot dan tekan Start, lalu siapkan kredensial di VPS. Jika kredensial kosong atau ID chat pribadi tidak valid, launcher berhenti.
 
 ```bash
 cd ~/futures/WickWatch
@@ -35,14 +34,21 @@ touch .env && chmod 600 .env
 nano .env
 ```
 
-Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID mengikuti .env.example, satu KEY=value per baris tanpa kutip. Gunakan ID chat pribadi berupa angka. Launcher hanya membaca dua variabel ini saat flag --telegram diberikan. Hindari memasukkan token di command line atau konfigurasi PM2.
+Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID mengikuti .env.example, satu KEY=value per baris tanpa kutip. Gunakan ID chat pribadi berupa angka. Launcher membaca kedua variabel ini saat mulai. Hindari memasukkan token di command line atau konfigurasi PM2.
 
 ```bash
-pm2 start run-pm2.sh --name wickwatch --interpreter bash -- --telegram
+pm2 start run-pm2.sh --name wickwatch --interpreter bash
 pm2 logs wickwatch --lines 30 --nostream
 ```
 
-Kirim `/status` di chat pribadi yang terdaftar. Balasan berisi evaluasi SQLite terakhir untuk ketiga aset, bukan pengambilan harga baru. DATA LAMA berarti evaluasi sudah lebih dari 17 menit. Bot mengabaikan perintah berusia lebih dari 120 detik. Gunakan satu instance dengan token khusus dan tanpa webhook. Mode ini juga mengaktifkan alert dan ringkasan harian.
+Jika proses wickwatch sudah terdaftar dengan run-pm2.sh, gunakan `pm2 restart wickwatch` sebagai pengganti start. Kirim `/start` di chat pribadi terdaftar setelah bot aktif. Bot memasang menu khusus chat itu.
+
+- `/start` dan `/help` menampilkan menu.
+- `/ping` mengecek respons bot Telegram.
+- `/status` menampilkan evaluasi terakhir ketiga aset. `/met`, `/hype`, dan `/sol` menampilkan satu aset.
+- `/range` menampilkan low, midpoint dan high Senin yang tersimpan untuk minggu berjalan.
+
+Harga berasal dari evaluasi SQLite terakhir. DATA LAMA berarti evaluasi sudah lebih dari 17 menit. Bot mengabaikan perintah berusia lebih dari 120 detik. Gunakan satu instance dengan token khusus dan tanpa webhook. Alert dan ringkasan harian 09.25 WITA aktif otomatis.
 
 Untuk autostart, jalankan `pm2 startup`, ikuti perintah sudo yang dicetak, lalu `pm2 save`. Untuk update gunakan `git pull --ff-only && .venv/bin/python -m pytest -q && pm2 restart wickwatch`. Perubahan .env dibaca saat restart.
 

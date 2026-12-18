@@ -162,10 +162,27 @@ def telegram_sender():
     return send
 
 
-def status_text(db, now):
+ASSET_COMMANDS = {s.removesuffix("USDT").lower(): s for s in config.SYMBOLS}
+COMMANDS = {
+    "start": "Mulai dan lihat menu WickWatch",
+    "help": "Daftar perintah",
+    "status": "Evaluasi terakhir semua aset",
+    "range": "Low, midpoint, dan high Senin UTC",
+    "ping": "Cek respons bot",
+    **{key: f"Evaluasi terakhir {symbol}" for key, symbol in ASSET_COMMANDS.items()},
+}
+
+
+def register_commands(token, chat):
+    commands = [{"command": k, "description": v} for k, v in COMMANDS.items()]
+    telegram_call(token, "setMyCommands", commands=json.dumps(commands),
+                  scope=json.dumps({"type": "chat", "chat_id": int(chat)}))
+
+
+def status_text(db, now, symbols=config.SYMBOLS):
     lines = [f"WickWatch | {datetime.fromtimestamp(now, WITA):%d/%m %H:%M} WITA",
              "Evaluasi terakhir (harga saat evaluasi)"]
-    for symbol in config.SYMBOLS:
+    for symbol in symbols:
         row = db.execute("SELECT evaluated_at,code,last_price FROM decisions "
                          "WHERE symbol=? ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()
         if row is None:
@@ -178,6 +195,30 @@ def status_text(db, now):
     return "\n".join(lines)
 
 
+def command_reply(db, now, command):
+    if command == "ping":
+        return f"WickWatch aktif | {datetime.fromtimestamp(now, WITA):%H:%M:%S} WITA"
+    if command == "status":
+        return status_text(db, now)
+    if command in ASSET_COMMANDS:
+        return status_text(db, now, (ASSET_COMMANDS[command],))
+    if command == "range":
+        local = datetime.fromtimestamp(now, WITA)
+        week = monday(now)
+        if local.weekday() == 0 or now < week + DAY:
+            return "Range Senin belum terkunci. Tunggu Selasa pukul 08.00 WITA."
+        lines = ["Monday CRT | Low / Midpoint / High"]
+        for symbol in config.SYMBOLS:
+            row = db.execute("SELECT low,mid,high FROM ranges WHERE symbol=? AND week=?",
+                             (symbol, week)).fetchone()
+            lines.append(f"{symbol} | " + (" / ".join(row) if row else "Belum ada data"))
+        return "\n".join(lines)
+    if command in ("start", "help"):
+        return "WickWatch | Monday CRT\n" + "\n".join(
+            f"/{key} — {label}" for key, label in COMMANDS.items())
+    return "Perintah tidak dikenal. Ketik /help untuk melihat menu."
+
+
 def poll_status(db, token, chat, send, offset):
     updates = telegram_call(token, "getUpdates", offset=offset, timeout=25,
                             allowed_updates='["message"]')
@@ -185,12 +226,14 @@ def poll_status(db, token, chat, send, offset):
         offset = update["update_id"] + 1
         msg = update.get("message", {})
         source = msg.get("chat", {})
+        text = msg.get("text", "").strip()
         now = int(time.time())
         if (source.get("type") == "private" and str(source.get("id")) == chat
                 and str(msg.get("from", {}).get("id")) == chat
-                and msg.get("text", "").strip() == "/status"
+                and text.startswith("/")
                 and -5 <= now - msg.get("date", 0) <= 120):
-            deliver(db, f"status:{update['update_id']}", status_text(db, now), send)
+            command = text.split()[0][1:].split("@")[0].lower()
+            deliver(db, f"status:{update['update_id']}", command_reply(db, now, command), send)
     return offset
 
 
@@ -199,12 +242,20 @@ def listen_status(send):
     chat = os.environ["TELEGRAM_CHAT_ID"].strip()
     db = sqlite3.connect("telegram.sqlite", timeout=10)
     offset = 0
+    menu_at = 0
     while True:
+        if time.monotonic() >= menu_at:
+            try:
+                register_commands(token, chat)
+                menu_at = float("inf")
+            except Exception as exc:
+                print("Telegram menu unavailable", type(exc).__name__, file=sys.stderr)
+                menu_at = time.monotonic() + 300
         try:
             offset = poll_status(db, token, chat, send, offset)
         except Exception as exc:
             # Telegram transport errors can include the bot token in the URL.
-            print("Telegram /status unavailable", type(exc).__name__, file=sys.stderr)
+            print("Telegram polling unavailable", type(exc).__name__, file=sys.stderr)
             time.sleep(15)
 
 

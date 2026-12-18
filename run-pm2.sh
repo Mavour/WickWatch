@@ -2,13 +2,15 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-if [[ ${1:-} == --telegram ]]; then
-    if [[ -f .env ]]; then
-        while IFS='=' read -r name value || [[ -n "$name" ]]; do
-            case "$name" in
-                TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID) export "$name=${value%$'\r'}" ;;
-            esac
-        done < .env
-    fi
+if [[ -f .env ]]; then
+    while IFS='=' read -r name value || [[ -n "$name" ]]; do
+        case "$name" in
+            TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID) export "$name=${value%$'\r'}" ;;
+        esac
+    done < .env
 fi
-exec .venv/bin/python -u bot.py "$@"
+if [[ ! ${TELEGRAM_CHAT_ID:-} =~ ^[1-9][0-9]*$ || -z ${TELEGRAM_BOT_TOKEN:-} ]]; then
+    echo 'Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID pribadi di .env sebelum menjalankan PM2.' >&2
+    exit 1
+fi
+exec .venv/bin/python -u bot.py --telegram "$@"

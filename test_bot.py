@@ -178,7 +178,7 @@ def test_private_status_only_and_dedupe(monkeypatch):
     messages = [dict(msg, chat={"id": 15, "type": "private"}),
                 dict(msg, chat={"id": 42, "type": "group"}),
                 {**msg, "from": {"id": 12}}, dict(msg, date=MON - 121),
-                dict(msg, text="/start"), msg]
+                dict(msg, text="hello"), msg]
     api = Mock(return_value=[{"update_id": i, "message": m}
                              for i, m in enumerate(messages, 1)])
     monkeypatch.setattr(bot, "telegram_call", api)
@@ -190,6 +190,37 @@ def test_private_status_only_and_dedupe(monkeypatch):
     assert "55.28 | NO_SWEEP" in text and "DATA LAMA" in text
     assert text.count("Belum ada data") == 2
     assert db.execute("SELECT id FROM deliveries").fetchall() == [("status:6",)]
+
+
+def test_telegram_menu_and_commands(monkeypatch):
+    db = bot.database(":memory:")
+    now = MON + DAY + 3600
+    monkeypatch.setattr(bot.time, "time", lambda: now)
+    db.execute("INSERT INTO ranges VALUES (?,?,?,?,?,?,?)",
+               ("SOLUSDT", MON, "100", "110", "105", "90", "120"))
+    assert "belum terkunci" in bot.command_reply(db, MON, "range")
+    commands = ["start", "help", "status", "range", "ping", "met", "hype", "sol"]
+    api = Mock()
+    monkeypatch.setattr(bot, "telegram_call", api)
+    bot.register_commands("fake", "42")
+    assert api.call_args.args == ("fake", "setMyCommands")
+    assert bot.json.loads(api.call_args.kwargs["scope"]) == {"type": "chat", "chat_id": 42}
+    assert [c["command"] for c in bot.json.loads(api.call_args.kwargs["commands"])] == commands
+    api.return_value = [
+        {"update_id": i, "message": {"text": "/" + c, "date": now,
+         "chat": {"id": 42, "type": "private"}, "from": {"id": 42}}}
+        for i, c in enumerate(commands + ["unknown"])]
+    send = Mock(return_value=1)
+    assert bot.poll_status(db, "fake", "42", send, 0) == 9
+    replies = [call.args[0] for call in send.call_args_list]
+    assert all("/" + c in replies[0] for c in commands)
+    assert replies[0] == replies[1]
+    assert all(symbol in replies[2] for symbol in bot.config.SYMBOLS)
+    assert "100 / 105 / 110" in replies[3]
+    assert "aktif" in replies[4]
+    for symbol, text in zip(bot.config.SYMBOLS, replies[5:8]):
+        assert symbol in text and text.count("USDT") == 1
+    assert "/help" in replies[8]
 
 
 def test_dry_run_never_polls_telegram(monkeypatch):
