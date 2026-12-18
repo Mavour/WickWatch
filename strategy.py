@@ -138,13 +138,19 @@ def evaluate(symbol, now, candles, quote, tick):
     direction = "LONG" if long else "SHORT"
     expiry = datetime.fromtimestamp(retest.end + cfg.ENTRY_SECONDS, WITA)
     message = (
-        f"[{symbol}] {direction} | Monday CRT | {local:%Y-%m-%d %H:%M:%S} WITA\n"
-        f"Entry: {lo:f} - {hi:f} | SL: {stop:f} | TP1: {levels.mid:f} | TP2: {target:f} "
-        f"| R:R bruto ke TP2: {reward / risk:.2f}R\n"
-        f"Alasan: sweep {extreme:f}, reclaim 4H dan retest 15m di {edge:f} "
-        f"| Batal sebelum entry jika: quote keluar band, TP1 tersentuh, "
-        f"close 15m {'di bawah' if long else 'di atas'} {edge:f}, "
-        f"atau lewat {expiry:%d/%m %H:%M} WITA "
-        f"| Link chart Binance: https://www.binance.com/en/futures/{symbol}"
+        f"[{symbol}] {direction} | Monday CRT\n"
+        f"{local:%d/%m/%Y %H:%M:%S} WITA\n\n"
+        f"Entry: {lo:f} - {hi:f}\n"
+        f"{'Ask' if long else 'Bid'}: {price:f}\n"
+        f"SL: {stop:f}\n"
+        f"TP1: {levels.mid:f} | TP2: {target:f}\n"
+        f"R:R bruto ke TP2: {reward / risk:.2f}R\n\n"
+        f"Sweep {extreme:f} | Reclaim 4H di {edge:f}\n"
+        f"Retest 15m: {datetime.fromtimestamp(retest.end, WITA):%d/%m %H:%M} WITA\n\n"
+        f"Batal sebelum entry jika:\n"
+        f"- Quote keluar zona atau TP1 tersentuh\n"
+        f"- Close 15m {'di bawah' if long else 'di atas'} {edge:f}\n"
+        f"- Lewat {expiry:%d/%m %H:%M} WITA\n\n"
+        f"https://www.binance.com/en/futures/{symbol}"
     )
     return Decision(direction, levels, message)

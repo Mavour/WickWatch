@@ -113,7 +113,11 @@ def test_restart_telegram(monkeypatch, tmp_path):
         assert db.execute("SELECT status,message_id FROM deliveries").fetchone() == ("SENT", "42")
         db.close()
     transport.assert_called_once()
-    assert parse_qs(transport.call_args.args[0].data.decode())["chat_id"] == ["123"]
+    payload = parse_qs(transport.call_args.args[0].data.decode())
+    assert payload["chat_id"] == ["123"]
+    assert payload["parse_mode"] == ["HTML"]
+    assert "🟢 <b>[SOLUSDT] LONG" in payload["text"][0]
+    assert 'href="https://www.binance.com/en/futures/SOLUSDT"' in payload["text"][0]
 
 
 def test_uncertain_delivery(capsys):
@@ -187,7 +191,7 @@ def test_private_status_only_and_dedupe(monkeypatch):
         assert bot.poll_status(db, "mock", "42", send, 0) == 7
     send.assert_called_once()
     text = send.call_args.args[0]
-    assert "55.28 | NO_SWEEP" in text and "DATA LAMA" in text
+    assert "55.28" in text and "belum menyapu" in text and "DATA LAMA" in text
     assert text.count("Belum ada data") == 2
     assert db.execute("SELECT id FROM deliveries").fetchall() == [("status:6",)]
 
@@ -216,11 +220,41 @@ def test_telegram_menu_and_commands(monkeypatch):
     assert all("/" + c in replies[0] for c in commands)
     assert replies[0] == replies[1]
     assert all(symbol in replies[2] for symbol in bot.config.SYMBOLS)
-    assert "100 / 105 / 110" in replies[3]
+    assert "100  /  105  /  110" in replies[3]
     assert "aktif" in replies[4]
     for symbol, text in zip(bot.config.SYMBOLS, replies[5:8]):
-        assert symbol in text and text.count("USDT") == 1
+        assert symbol in text and not any(s in text for s in bot.config.SYMBOLS if s != symbol)
     assert "/help" in replies[8]
+
+
+def test_telegram_views(monkeypatch):
+    from xml.etree import ElementTree
+    db = bot.database(":memory:")
+    now = MON + DAY + 1205
+    for symbol, value, reason in zip(bot.config.SYMBOLS, ["99.0000", "111.000", "105.000"],
+                                     ["RECLAIM_LATE", "LOST_BOUNDARY", "TP1_TOUCHED"]):
+        db.execute("INSERT INTO ranges VALUES (?,?,?,?,?,?,?)",
+                   (symbol, MON, "100.00", "110.000", "105", "90", "120"))
+        db.execute("INSERT INTO decisions VALUES (?,?,?,?)", (symbol, now, reason, value))
+    views = {c: bot.command_reply(db, now, c) for c in bot.COMMANDS}
+    for view in views.values():
+        ElementTree.fromstring(f"<root>{view}</root>")
+        assert len(view) < 4096
+    assert "99.0000" not in views["status"] and "RECLAIM_LATE" not in views["status"]
+    assert "Tutup 15m 08:15" in views["status"] and "08:20" in views["status"]
+    assert "di bawah Low" in views["met"] and "di atas High" in views["hype"]
+    assert views["status"].count("Evaluasi 08:20") == 1
+    assert "50.0% rentang" in views["sol"] and "TP1_TOUCHED" in views["sol"]
+    db.execute("UPDATE decisions SET evaluated_at=? WHERE symbol='SOLUSDT'", (now - 60,))
+    assert "Evaluasi 08:19" in bot.command_reply(db, now, "status")
+    assert "Minggu lalu" not in bot.command_reply(db, now + 2000, "sol")
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", "mock")
+    monkeypatch.setenv("TELEGRAM_CHAT_ID", "42")
+    api = Mock(return_value={"message_id": 55})
+    monkeypatch.setattr(bot, "telegram_call", api)
+    bot.telegram_sender()(views["start"])
+    keyboard = bot.json.loads(api.call_args.kwargs["reply_markup"])["keyboard"]
+    assert all(key[1:] in bot.COMMANDS for row in keyboard for key in row)
 
 
 def test_dry_run_never_polls_telegram(monkeypatch):

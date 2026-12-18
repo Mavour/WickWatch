@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
 import config
+from display import MENU, UNHEALTHY, asset_block, range_text, status_text, telegram_alert
 from strategy import Bar, DAY, Decision, Quote, STEP, WEEK, WITA, evaluate, monday
 
 
@@ -156,8 +157,16 @@ def telegram_sender():
         raise SystemExit("Mode Telegram memerlukan TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID.")
 
     def send(message):
+        options = {}
+        if message.startswith("[") and "\nhttps://www.binance.com/en/futures/" in message:
+            message = telegram_alert(message)
+        if message == MENU:
+            options["reply_markup"] = json.dumps({
+                "keyboard": [["/status", "/range", "/ping"], ["/met", "/hype", "/sol"]],
+                "resize_keyboard": True,
+            })
         result = telegram_call(token, "sendMessage", chat_id=chat, text=message,
-                               disable_web_page_preview="true")
+                               parse_mode="HTML", disable_web_page_preview="true", **options)
         return result["message_id"]
     return send
 
@@ -179,43 +188,17 @@ def register_commands(token, chat):
                   scope=json.dumps({"type": "chat", "chat_id": int(chat)}))
 
 
-def status_text(db, now, symbols=config.SYMBOLS):
-    lines = [f"WickWatch | {datetime.fromtimestamp(now, WITA):%d/%m %H:%M} WITA",
-             "Evaluasi terakhir (harga saat evaluasi)"]
-    for symbol in symbols:
-        row = db.execute("SELECT evaluated_at,code,last_price FROM decisions "
-                         "WHERE symbol=? ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()
-        if row is None:
-            lines.append(f"{symbol} | Belum ada data")
-            continue
-        stamp, code, price = row
-        stale = " | DATA LAMA" if now - stamp > STEP + 120 else ""
-        lines.append(f"{symbol} | {price or 'N/A'} | {code} | "
-                     f"{datetime.fromtimestamp(stamp, WITA):%d/%m %H:%M}{stale}")
-    return "\n".join(lines)
-
-
 def command_reply(db, now, command):
     if command == "ping":
-        return f"WickWatch aktif | {datetime.fromtimestamp(now, WITA):%H:%M:%S} WITA"
+        return f"🟢 <b>WickWatch aktif</b>  ·  {datetime.fromtimestamp(now, WITA):%H:%M:%S} WITA\n/status untuk cek data pasar"
     if command == "status":
         return status_text(db, now)
     if command in ASSET_COMMANDS:
         return status_text(db, now, (ASSET_COMMANDS[command],))
     if command == "range":
-        local = datetime.fromtimestamp(now, WITA)
-        week = monday(now)
-        if local.weekday() == 0 or now < week + DAY:
-            return "Range Senin belum terkunci. Tunggu Selasa pukul 08.00 WITA."
-        lines = ["Monday CRT | Low / Midpoint / High"]
-        for symbol in config.SYMBOLS:
-            row = db.execute("SELECT low,mid,high FROM ranges WHERE symbol=? AND week=?",
-                             (symbol, week)).fetchone()
-            lines.append(f"{symbol} | " + (" / ".join(row) if row else "Belum ada data"))
-        return "\n".join(lines)
+        return range_text(db, now)
     if command in ("start", "help"):
-        return "WickWatch | Monday CRT\n" + "\n".join(
-            f"/{key} — {label}" for key, label in COMMANDS.items())
+        return MENU
     return "Perintah tidak dikenal. Ketik /help untuk melihat menu."
 
 
@@ -313,14 +296,14 @@ def record(db, symbol, now, decision, last, send):
 
 
 DATA_ERRORS = (OSError, HTTPException, ValueError, TypeError, LookupError, InvalidOperation)
-UNHEALTHY = {"DATA_ERROR", "DATA_GAP", "STALE_QUOTE", "BAD_DATA", "RANGE_CHANGED", "CLOCK_SKEW"}
 
 
 def cycle(db, send, summary=False, once=False, *, symbols=None, cache=None):
     failed = []
     started = int(time.time())
     local = datetime.fromtimestamp(started, WITA)
-    lines = [f"Monday CRT | {local:%Y-%m-%d %H:%M} WITA"]
+    lines = [f"Monday CRT | {local:%Y-%m-%d %H:%M} WITA" if send is print else
+             f"☀️ <b>Ringkasan harian</b>  ·  {local:%d/%m %H:%M} WITA\nHarga terakhir · USDT"]
     try:
         sizes = ticks()
         server = market("v1/time")["serverTime"] // 1000
@@ -373,12 +356,16 @@ def cycle(db, send, summary=False, once=False, *, symbols=None, cache=None):
         code = record(db, symbol, now, decision, last, send)
         if code in UNHEALTHY and code != "RANGE_CHANGED":
             failed.append(symbol)
-        health = "OK" if code not in UNHEALTHY and last else "BERMASALAH"
-        lines.append(f"{symbol} | Harga: {last or 'N/A'} | {code} | Data: {health}")
+        if summary:
+            health = "Data lengkap" if code not in UNHEALTHY and last else "Data bermasalah"
+            if send is print:
+                lines.append(f"{symbol} | {last or 'N/A'} | {code} | {health}")
+            else:
+                lines.append(asset_block(symbol, code, last) + f"\n<i>{health}</i>")
         if once and code not in ("LONG", "SHORT"):
             print(f"{symbol} SKIP | {code}")
     if summary:
-        deliver(db, f"daily:{local.date()}", "\n".join(lines), send)
+        deliver(db, f"daily:{local.date()}", "\n\n".join(lines), send)
     return failed
 
 

@@ -43,9 +43,9 @@ pm2 logs wickwatch --lines 30 --nostream
 
 Jika proses wickwatch sudah terdaftar dengan run-pm2.sh, gunakan `pm2 restart wickwatch` sebagai pengganti start. Kirim `/start` di chat pribadi terdaftar setelah bot aktif. Bot memasang menu khusus chat itu.
 
-- `/start` dan `/help` menampilkan menu.
+- `/start` dan `/help` menampilkan menu dan enam tombol pintas.
 - `/ping` mengecek respons bot Telegram.
-- `/status` menampilkan evaluasi terakhir ketiga aset. `/met`, `/hype`, dan `/sol` menampilkan satu aset.
+- `/status` menampilkan harga, waktu evaluasi, waktu tutup candle 15m dan alasan keputusan. `/met`, `/hype`, dan `/sol` menampilkan detail aset, kode keputusan dan tautan chart. Saat data valid, posisi di dalam range dinyatakan sebagai persentase lebar range dari low (0%) hingga high (100%). Di luar range, persentase menunjukkan jarak harga terhadap batas yang dilewati.
 - `/range` menampilkan low, midpoint dan high Senin yang tersimpan untuk minggu berjalan.
 
 Harga berasal dari evaluasi SQLite terakhir. DATA LAMA berarti evaluasi sudah lebih dari 17 menit. Bot mengabaikan perintah berusia lebih dari 120 detik. Gunakan satu instance dengan token khusus dan tanpa webhook. Alert dan ringkasan harian 09.25 WITA aktif otomatis.
@@ -144,10 +144,24 @@ Pantau stderr dan tabel decisions. Jika RANGE_CHANGED berulang, bandingkan level
 Angka berikut hanya untuk pengujian. Output dipersingkat.
 
 ```text
-[SOLUSDT] LONG | Monday CRT | 2026-12-15 12:15:00 WITA
-Entry: 100 - 100.30 | SL: 98.99 | TP1: 105 | TP2: 110 | R:R bruto ke TP2: 8.49R
-[HYPEUSDT] SHORT | Monday CRT | 2026-12-15 12:15:00 WITA
-Entry: 109.67 - 110 | SL: 111.01 | TP1: 105 | TP2: 100 | R:R bruto ke TP2: 8.37R
+[SOLUSDT] LONG | Monday CRT
+15/12/2026 12:15:00 WITA
+
+Entry: 100 - 100.30
+Ask: 100.10
+SL: 98.99
+TP1: 105 | TP2: 110
+R:R bruto ke TP2: 8.49R
+
+[HYPEUSDT] SHORT | Monday CRT
+15/12/2026 12:15:00 WITA
+
+Entry: 109.67 - 110
+Bid: 109.90
+SL: 111.01
+TP1: 105 | TP2: 100
+R:R bruto ke TP2: 8.37R
+
 METUSDT SKIP | OUT_OF_BAND
 ```
 
