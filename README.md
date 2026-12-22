@@ -48,6 +48,26 @@ Jika proses wickwatch sudah terdaftar dengan run-pm2.sh, gunakan `pm2 restart wi
 - `/status` menampilkan harga, waktu evaluasi, waktu tutup candle 15m dan alasan keputusan. `/met`, `/hype`, dan `/sol` menampilkan detail aset, kode keputusan dan tautan chart. Saat data valid, posisi di dalam range dinyatakan sebagai persentase lebar range dari low (0%) hingga high (100%). Di luar range, persentase menunjukkan jarak harga terhadap batas yang dilewati.
 - `/range` menampilkan low, midpoint dan high Senin yang tersimpan untuk minggu berjalan.
 
+### Watchlist aktif
+
+Perintah hanya diproses dalam chat pribadi bila ID pengirim dan ID chat sama dengan TELEGRAM_CHAT_ID. Kontrak harus terdaftar persis di exchangeInfo Binance USDⓈ-M, TRADING, PERPETUAL, quote USDT dan memiliki PRICE_FILTER.tickSize positif. Batas MAX_ASSETS di config.py adalah 10 total termasuk aset bawaan.
+
+| Perintah | Hasil |
+|---|---|
+| `/add BTC` atau `/add BTCUSDT` | Aktifkan BTCUSDT dan antrekan evaluasi sekarang. Pengulangan aman. |
+| `/coins` | Daftar aktif dan kode terakhir atau DATA PENDING. |
+| `/coin BTC` | Detail keputusan, range dan alert terakhir. |
+| `/remove BTC` | Hentikan pemantauan dan batalkan pekerjaan BTC. Riwayat tetap tersimpan. |
+| `/status` dan `/range` | Ikuti watchlist aktif. Shortcut /met, /hype, /sol hanya untuk aset yang aktif. |
+
+Saat pertama kali menjalankan versi ini, SQLite lama mendapat tabel tambahan tanpa menghapus data. METUSDT, HYPEUSDT, SOLUSDT ditambahkan sekali. Daftar yang dikosongkan tetap kosong setelah restart. Setiap penambahan mendapat ID baru. Hasil pekerjaan untuk ID yang sudah dihapus dibuang sebelum pengiriman. Pesan yang sudah dikirim ke Telegram tidak dapat ditarik kembali oleh /remove.
+
+Setelah /add, DATA PENDING berarti aset aktif dan sedang dimuat atau datanya belum lengkap. Bot mengisi riwayat candle tertutup, lalu mengecek quote baru. Setup yang masih valid langsung menghasilkan Entry Ready tanpa menunggu penutupan berikutnya. Jika belum layak, bot memberi alasan, misalnya MONDAY_WITA, DATA_GAP atau WAIT_RETEST. Saat data pulih aset diproses normal. Tidak ada pengiriman ulang entry minggu yang sama setelah remove dan add lagi.
+
+### Verifikasi Telegram
+
+Lihat baris Alert di /status. Contoh `Alert 22/12 14:35 · LONG · SENT · ID 1234` berarti Telegram mengembalikan message_id untuk alert entry. Ini tidak memastikan pesan dibaca atau terjadi transaksi. FAILED berarti Telegram jelas menolak permintaan. Bot hanya mencoba satu kali lagi untuk arah dan reclaim yang sama setelah jeda dan validasi ulang. UNKNOWN mencakup timeout atau proses berhenti saat pengiriman. Bot tidak mengirim ulang otomatis. Riwayat sebelum migrasi bisa tidak mempunyai waktu atau arah yang lengkap. Respons /ping hanya membuktikan bot menjawab perintah.
+
 Harga berasal dari evaluasi SQLite terakhir. DATA LAMA berarti evaluasi sudah lebih dari 17 menit. Bot mengabaikan perintah berusia lebih dari 120 detik. Gunakan satu instance dengan token khusus dan tanpa webhook. Alert dan ringkasan harian 09.25 WITA aktif otomatis.
 
 Untuk autostart, jalankan `pm2 startup`, ikuti perintah sudo yang dicetak, lalu `pm2 save`. Untuk update gunakan `git pull --ff-only && .venv/bin/python -m pytest -q && pm2 restart wickwatch`. Perubahan .env dibaca saat restart.
@@ -110,14 +130,23 @@ Parameter ada di `config.py`. Fungsi `evaluate` menerima waktu eksplisit, bar, q
 1. Saat mulai dan saat tanggal UTC berubah, bot mengambil seluruh jendela dari awal minggu UTC sebelumnya sampai bar terakhir yang selesai. Setiap penutupan 15m (jeda 6 detik), bot memuat ulang bar terakhir di cache dan semua bar baru. Cache di RAM hanya menyimpan riwayat lengkap per aset. Gap membatalkan cache dan memicu pemuatan penuh pada percobaan berikutnya. Koreksi bursa pada bar yang lebih lama baru terbaca saat pemuatan penuh. Setelah restart hanya kondisi terbaru yang dievaluasi. Candle hidup dibuang. Jam komputer harus sinkron dengan server dalam 5 detik. Quote lebih tua dari 60 detik atau dari masa depan diblokir.
 2. Agregasi 96 bar membentuk Senin UTC, 672 bar membentuk minggu sebelumnya, dan 16 bar membentuk 4H UTC. Senin WITA selalu diblokir. Range terkunci Selasa 08.00 WITA. Perubahan level tersimpan menyebabkan RANGE_CHANGED.
 3. Sweep dimulai saat close 15m pertama yang low/high-nya melampaui batas. Ekstrem diperbarui sampai close 4H pertama yang benar-benar di dalam range, maksimal 24 jam. Jika dua sisi valid bersamaan, AMBIGUOUS. Konfirmasi terbaru menggantikan yang lama. Pembatalan sendiri tidak memicu arah lain.
-4. Retest pertama setelah reclaim harus bersinggungan dengan zona ±0,3% dan close di dalam range dalam 8 jam. Umur dihitung dari close retest sampai detik evaluasi, maksimal 75 menit. Retest berikutnya tidak memperpanjang masa berlaku konfirmasi yang sama. Close reclaim yang sudah mencapai TP1, sentuhan TP1 pada bar tertutup berikutnya, atau close di luar batas setelah retest membatalkan setup. Pergerakan intrabar yang belum tutup tidak dinilai.
-5. LONG memakai ask, SHORT memakai bid. Ujung band 0,3% dibulatkan ke arah batas Senin sesuai PRICE_FILTER.tickSize. SL satu tick di luar ekstrem. TP1 midpoint matematis (bisa setengah tick), TP2 batas lawan. R bruto = jarak tengah band ke TP2 dibagi jarak tengah band ke SL, minimal 2 tanpa biaya, funding atau slippage. Band harus berakhir sebelum TP1.
+4. Retest pertama setelah reclaim harus bersinggungan dengan zona ±0,3% dan close di dalam range dalam 8 jam. Umur dihitung dari close retest sampai detik evaluasi, maksimal 75 menit. Retest berikutnya tidak memperpanjang masa berlaku konfirmasi yang sama. Close reclaim yang sudah mencapai TP1, sentuhan TP1 pada bar tertutup berikutnya, atau close di luar batas setelah retest membatalkan setup. High/low candle berjalan hanya boleh membatalkan entry bila TP1 sudah tersentuh. Candle berjalan tidak pernah mengonfirmasi setup.
+5. LONG memakai ask, SHORT memakai bid. Ujung band 0,3% dibulatkan ke arah batas Senin sesuai PRICE_FILTER.tickSize. SL satu tick di luar wick paling jauh dari awal sweep hingga retest pertama, termasuk keduanya. Hitung ulang R setelah menetapkan SL. TP1 midpoint matematis (bisa setengah tick), TP2 batas lawan. R bruto = jarak tengah band ke TP2 dibagi jarak tengah band ke SL, minimal 2 tanpa biaya, funding atau slippage. Band harus berakhir sebelum TP1.
 6. Untuk level minggu lalu di antara quote entry dan TP1, cek 4H lengkap sejak Senin UTC. LONG ditolak bila bar menyentuh level lalu close di bawahnya, sampai close di atasnya. SHORT berlaku simetris. Tidak ada pemicu jam NY.
-7. Ringkasan berjalan sekali pada menit 09.25 WITA bila proses aktif. Harga terakhir berasal dari ticker, N/A jika gagal atau basi. Evaluasi ringkasan tidak mengirim entry. SUMMARY_ONLY berarti setup valid saat ringkasan tanpa riwayat alert. Tidak ada pengiriman susulan untuk hari yang terlewat.
+7. Jika seluruh syarat struktural lolos, WAIT_ENTRY_BAND memantau quote tiap 30 detik sampai ada alert, pembatalan atau usia retest melewati 75 menit. WIDE_SPREAD menunggu spread membaik. Maksimum spread awal 0,20% dari mid-quote (MAX_SPREAD). Riwayat bar tertutup dipakai ulang dalam slot yang sama. Bot memeriksa freshness dan veto TP1 sebelum mengirim. Harga yang melintas di antara pemeriksaan dapat terlewat.
+8. Ringkasan berjalan terpisah pukul 09.25 WITA dengan harga ticker dan keputusan terakhir di SQLite. Jika proses baru hidup sesudahnya, satu ringkasan dikirim untuk hari WITA tersebut selama ID harian belum dipakai. Ringkasan tidak memicu evaluasi entry.
+
+### Tahap notifikasi
+
+Setelah reclaim 4H baru, Setup Detected mengingatkan bahwa retest masih ditunggu. Maksimal satu pemberitahuan awal per simbol per minggu. Entry Invalidated hanya untuk setup yang sudah diberitahukan dan batal sebelum ada entry. Saat Entry Ready terkirim, quote ask LONG atau bid SHORT menjadi acuan simulasi. Bot tidak membaca posisi pengguna. Setiap candle 15m tertutup berikutnya dicek terhadap TP1, TP2 dan SL asli. Jika TP1 dan TP2 tercapai bersama, hanya ada satu pesan TP2. Jika TP dan SL bersamaan atau wick mungkin terjadi sebelum sinyal, hasil ditandai tidak pasti. Saat restart, bot memperbarui tahap dari bar yang tersedia tanpa mengirim rentetan peristiwa lama. Satu simulasi aktif per simbol hingga selesai atau dihapus.
+
+### Insight khusus replay
+
+`python bot.py --replay examples.json` berjalan offline. Replay mencatat sweep daily UTC yang kembali ditutup di dalam range hari sebelumnya, high atau low hari tertutup terakhir yang terdekat, dan sesi indikatif UTC tetap (Asia 00–09, London 07–16, NY 13–22, tanpa penyesuaian DST). Uji arah D+1 membentuk kandidat dari dua hari yang telah tutup, lalu membandingkan close hari berikutnya setelah selesai. Hasil per snapshot simbol hanya ilustrasi arah, bukan PnL. Tidak ada filter sesi, daily atau NY open pada strategi live. Data sintetis belum cukup untuk memvalidasi performa pasar.
 
 ## Audit dan kegagalan
 
-`ranges` menyimpan high, low, midpoint dan dua level minggu lalu. `decisions` menyimpan waktu Unix detik, simbol, kode dan harga (close 15m saat evaluasi biasa, ticker saat ringkasan). Contoh pemeriksaan dengan SQLite:
+`ranges` menyimpan high, low, midpoint dan dua level minggu lalu. `decisions` menyimpan waktu Unix detik, simbol, kode dan harga (close 15m terakhir, termasuk untuk pemeriksaan quote). Contoh pemeriksaan dengan SQLite:
 
 ```sql
 SELECT datetime(evaluated_at,'unixepoch','+8 hours') AS wita, symbol, code, last_price
@@ -125,7 +154,7 @@ FROM decisions ORDER BY rowid DESC LIMIT 12;
 SELECT id, status, message_id FROM deliveries;
 ```
 
-ID unik berupa simbol dan awal minggu UTC, tanpa arah, atau tanggal lokal untuk ringkasan. Bot menyimpan PENDING sebelum I/O lalu SENT dengan message_id, DRY_RUN atau UNKNOWN. Setelah crash atau timeout status PENDING/UNKNOWN tetap memblokir pengiriman ulang. Pesan bisa tidak sampai. Periksa chat dan database secara manual. DUPLICATE berarti ID sudah dipakai.
+ID unik berupa simbol dan awal minggu UTC, tanpa arah, atau tanggal lokal untuk ringkasan. Bot menyimpan PENDING sebelum I/O lalu SENT dengan message_id, DRY_RUN, FAILED atau UNKNOWN. Setelah crash atau timeout status PENDING/UNKNOWN tetap memblokir pengiriman ulang. Pesan bisa tidak sampai. Periksa chat dan database secara manual. DUPLICATE berarti ID sudah dipakai.
 
 DATA_ERROR, DATA_GAP, BAD_DATA, CLOCK_SKEW dan STALE_QUOTE memblokir entry. Umur quote dihitung terhadap waktu server Binance setelah quote diterima.
 
@@ -135,7 +164,7 @@ Koneksi Binance tetap memeriksa rantai sertifikat dan nama fapi.binance.com, den
 
 ## Operasi berkelanjutan
 
-Dalam mode kontinu, hanya aset dengan kegagalan data sementara yang diulang setelah 30 detik lalu 90 detik, selama masih dalam slot 15m yang sama. Pembatasan request dapat memperpanjang jeda. Setiap percobaan mencatat keputusan dan memakai quote baru. SKIP strategi dan RANGE_CHANGED tidak memicu pengulangan. Jika SQLite terkunci saat siklus berlangsung, bot menunggu 15 detik lalu mencoba lagi. Pengiriman Telegram yang statusnya tidak pasti tetap tidak diulang.
+Pekerjaan untuk simbol yang sama berjalan serial. Simbol lain dan ringkasan dapat berjalan bersamaan. Data tidak lengkap dijadwalkan ulang setelah 30, 60, 120, 240, lalu maksimal 300 detik, atau saat slot baru. Cooldown Binance diutamakan. Setiap restart memuat ulang data terbaru dan watchlist dari SQLite.
 
 Pantau stderr dan tabel decisions. Jika RANGE_CHANGED berulang, bandingkan level tersimpan dengan data Binance sebelum bertindak. Pastikan direktori kerja tetap sama, SQLite dapat ditulis dan ruang disk cukup. Bot tidak memasang layanan sistem atau menyalakan diri setelah komputer reboot. Jalankan kembali perintah mode kontinu setelah reboot. Simulasi jadwal di pytest menggunakan waktu virtual.
 
@@ -162,7 +191,7 @@ SL: 111.01
 TP1: 105 | TP2: 100
 R:R bruto ke TP2: 8.37R
 
-METUSDT SKIP | OUT_OF_BAND
+METUSDT SKIP | WAIT_ENTRY_BAND
 ```
 
 Integrasi memakai [Binance USDⓈ-M](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/) pada host fapi.binance.com dengan GET publik untuk time, exchangeInfo, klines, bookTicker dan ticker/price. Pengiriman opsional memakai [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage).

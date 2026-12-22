@@ -5,6 +5,7 @@ from decimal import Decimal
 from html import escape
 
 import config
+from watchlist import members
 from strategy import DAY, STEP, WITA, monday
 
 
@@ -16,14 +17,16 @@ MENU = (
     "/range  ·  Batas dan titik tengah Senin\n\n"
     "<b>Detail aset</b>\n"
     "/met     /hype     /sol\n\n"
+    "<b>Watchlist</b>\n/coins  ·  /coin BTC\n/add BTC  ·  /remove BTC\n\n"
     "<b>Kontrol bot</b>\n"
     "/ping  ·  Cek respons Telegram\n"
     "/start  ·  Menu utama     /help  ·  Bantuan\n\n"
-    "🔔 Alert saat setup valid\n"
+    "🔔 Setup → Entry → TP / SL simulasi\n"
     "Ringkasan harian pukul 09.25 WITA"
 )
 
 REASONS = {
+    "DATA_PENDING": "Menunggu data lengkap untuk evaluasi.",
     "MONDAY_WITA": "Senin WITA. Entry dinonaktifkan.",
     "RANGE_UNLOCKED": "Range terkunci Selasa pukul 08.00 WITA.",
     "NO_SWEEP": "Harga belum menyapu batas Senin.",
@@ -35,7 +38,9 @@ REASONS = {
     "RETEST_LATE": "Tidak ada retest valid dalam 8 jam.",
     "LOST_BOUNDARY": "Setelah retest, candle 15m tutup lagi di luar batas.",
     "RETEST_EXPIRED": "Retest sudah lewat 75 menit.",
-    "OUT_OF_BAND": "Bid atau ask di luar zona entry.",
+    "WAIT_ENTRY_BAND": "Menunggu bid atau ask masuk zona entry.",
+    "WIDE_SPREAD": "Spread terlalu lebar. Tunggu quote berikutnya.",
+    "FAILED": "Telegram menolak alert.",
     "LOW_RR": "Jarak ke target atau rasio imbalan belum cukup.",
     "WEEKLY_REJECTION": "Level minggu lalu masih menahan harga di jalur ke TP1.",
     "DATA_ERROR": "Data Binance gagal dimuat.",
@@ -70,23 +75,50 @@ def telegram_alert(message):
     heading, body = message.split("\n", 1)
     body, url = body.rsplit("\n", 1)
     icon = "🟢" if " LONG " in heading else "🔴"
-    return (f"{icon} <b>{escape(heading)}</b>\n{escape(body)}\n"
+    return (f"{icon} <b>{escape(heading)}</b>\n<b>ENTRY READY</b>\n{escape(body)}\n"
+            "<i>TP/SL dipantau dari quote di atas. Simulasi tanpa order.</i>\n"
             f'<a href="{escape(url)}">Buka chart Binance ↗</a>')
 
 
 def badge(code):
-    if code in UNHEALTHY:
+    if code in UNHEALTHY or code == "DATA_PENDING":
         return "⚠️ DATA"
     if code in ("LONG", "SHORT"):
         return "🟢 LONG" if code == "LONG" else "🔴 SHORT"
-    if code.startswith("WAIT_") or code in ("NO_SWEEP", "MONDAY_WITA", "RANGE_UNLOCKED"):
+    if code.startswith("WAIT_") or code in ("NO_SWEEP", "MONDAY_WITA", "RANGE_UNLOCKED", "WIDE_SPREAD"):
         return "⏳ TUNGGU"
     if code.startswith("ALERT_") or code in ("DUPLICATE", "UNKNOWN", "SUMMARY_ONLY"):
         return "🔔 ALERT"
     return "⚪ SKIP"
 
 
-def asset_block(symbol, code, value, stale=False):
+PHASES = {
+    "READY": "Pantau TP1 atau SL",
+    "TP1_HIT": "🎯 TP1 tercapai · Pantau TP2 atau SL awal",
+    "TP2_HIT": "🏁 TP2 tercapai",
+    "SL_HIT": "🛑 SL tercapai",
+    "SL_AFTER_TP1": "🛑 SL tercapai setelah TP1",
+    "AMBIGUOUS_HIT": "⚠️ Urutan TP dan SL tidak pasti",
+    "UNVERIFIED": "⚠️ Hasil tidak bisa dipastikan",
+    "UNKNOWN": "⚠️ Pengiriman entry tidak terkonfirmasi",
+}
+
+
+def asset_block(db, symbol, code, value, now, stale=False, detail=False):
+    watch = db.execute(
+        "SELECT phase,direction,entry,stop,tp1,tp2,entry_at FROM watches WHERE symbol=? "
+        "AND entry_at IS NOT NULL AND phase NOT IN ('REMOVED','FAILED','UNKNOWN') "
+        "AND (week=? OR phase IN ('READY','TP1_HIT')) "
+        "ORDER BY week DESC LIMIT 1", (symbol, monday(now))).fetchone()
+    if watch and not stale and code not in UNHEALTHY:
+        phase, direction, entry, stop, tp1, tp2, entered = watch
+        block = (f"<b>{symbol}</b>  ·  <code>{price(value)}</code>  ·  {direction}\n"
+                 f"Simulasi · {PHASES[phase]}")
+        if detail:
+            start = datetime.fromtimestamp(entered, WITA)
+            block += (f"\nAcuan {start:%d/%m %H:%M} · <code>{price(entry)}</code>\n"
+                      f"TP1 {price(tp1)}  ·  TP2 {price(tp2)}  ·  SL {price(stop)}")
+        return block
     label = "⚠️ DATA LAMA" if stale else badge(code)
     reason = REASONS.get(code, escape(code))
     return (f"<b>{symbol}</b>  ·  <code>{price(value)}</code>  ·  {label}\n"
@@ -119,21 +151,45 @@ def range_block(db, now, symbol, value=None):
             f"<code>{price(prev_low)}  /  {price(prev_high)}</code>")
 
 
-def status_text(db, now, symbols=config.SYMBOLS):
+def last_alert(db, symbol):
+    row = db.execute(
+        "SELECT a.stamp,a.direction,d.status,d.message_id FROM alert_info a "
+        "JOIN deliveries d ON d.id=a.id WHERE a.symbol=? ORDER BY a.stamp DESC LIMIT 1",
+        (symbol,)).fetchone()
+    if not row:
+        row = db.execute(
+            "SELECT x.evaluated_at,x.code,d.status,d.message_id FROM decisions x "
+            "JOIN deliveries d ON d.id=x.symbol||':'||(((x.evaluated_at+259200)/604800)*604800-259200) "
+            "WHERE x.symbol=? AND x.code IN ('LONG','SHORT') ORDER BY x.rowid DESC LIMIT 1",
+            (symbol,)).fetchone()
+    if not row:
+        return "Alert · belum tercatat"
+    stamp, side, state, message_id = row
+    state = "UNKNOWN" if state == "PENDING" else state
+    suffix = f" · ID {escape(str(message_id))}" if message_id is not None else ""
+    return f"Alert {datetime.fromtimestamp(stamp, WITA):%d/%m %H:%M} · {side} · {state}{suffix}"
+
+
+def status_text(db, now, symbols=None):
     local = datetime.fromtimestamp(now, WITA)
-    detail = len(symbols) == 1
+    detail = symbols is not None
+    if symbols is None:
+        symbols = tuple(members(db))
+    if not symbols:
+        return "Watchlist kosong. Gunakan /add BTC."
     lines = [f"📊 <b>WickWatch</b>  ·  {local:%d/%m %H:%M} WITA\nHarga saat evaluasi · USDT"]
     timings = []
     for symbol in symbols:
         row = db.execute("SELECT evaluated_at,code,last_price FROM decisions "
                          "WHERE symbol=? ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()
-        if not row:
-            lines.append(f"⏳ <b>{symbol}</b> · Belum ada data")
+        pending = db.execute("SELECT pending FROM watchlist WHERE symbol=?", (symbol,)).fetchone()
+        if not row or (pending and pending[0]):
+            lines.append(f"⏳ <b>{symbol}</b> · DATA PENDING · Belum ada data valid\n{last_alert(db, symbol)}")
             timings.append("")
             continue
         stamp, code, value = row
         stale = now - stamp > STEP + 120 or stamp > now + 5
-        block = asset_block(symbol, code, value, stale)
+        block = asset_block(db, symbol, code, value, now, stale, detail) + "\n" + last_alert(db, symbol)
         checked = datetime.fromtimestamp(stamp, WITA)
         stamp_format = "%H:%M" if checked.date() == local.date() else "%d/%m %H:%M"
         timing = f"Evaluasi {checked.strftime(stamp_format)}"
@@ -153,7 +209,7 @@ def status_text(db, now, symbols=config.SYMBOLS):
         else:
             for i, timing in enumerate(timings, 1):
                 lines[i] += timing
-        lines.append("Detail  ·  " + "   ".join(f"/{s[:-4].lower()}" for s in symbols))
+        lines.append("Detail  ·  /coin BTC     Daftar  ·  /coins")
     return "\n\n".join(lines)
 
 
@@ -164,6 +220,6 @@ def range_text(db, now):
         return "⏳ Range Senin belum terkunci. Tunggu Selasa pukul 08.00 WITA."
     date = datetime.fromtimestamp(week, WITA)
     lines = [f"📐 <b>Range Senin</b>  ·  {date:%d/%m/%Y}\nLow  /  Midpoint  /  High  ·  USDT"]
-    for symbol in config.SYMBOLS:
+    for symbol in members(db):
         lines.append(f"<b>{symbol}</b>\n{range_block(db, now, symbol)}")
     return "\n\n".join(lines)

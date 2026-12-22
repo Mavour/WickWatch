@@ -30,10 +30,20 @@ class Levels(NamedTuple):
     previous_high: D
 
 
+class Setup(NamedTuple):
+    side: int
+    confirmed: int
+    extreme: D
+    edge: D
+    quote: D
+    stop: D | None = None
+
+
 class Decision(NamedTuple):
     code: str
     levels: Levels | None = None
     message: str = ""
+    setup: Setup | None = None
 
 
 def monday(now):
@@ -77,7 +87,7 @@ def rejected(bars, level, side):
     return blocked
 
 
-def evaluate(symbol, now, candles, quote, tick):
+def evaluate(symbol, now, candles, quote, tick, *, live=None):
     local = datetime.fromtimestamp(now, WITA)
     week = monday(now)
     bars = [b for b in candles if b.end <= now]
@@ -92,8 +102,10 @@ def evaluate(symbol, now, candles, quote, tick):
     previous, mon = aggregate(bars[:672]), aggregate(bars[672:768])
     levels = Levels(mon.low, mon.high, (mon.high + mon.low) / 2, previous.low, previous.high)
 
+    context = None
+
     def skip(code):
-        return Decision(code, levels)
+        return Decision(code, levels, setup=context)
 
     if not 0 <= now - quote.time <= cfg.QUOTE_MAX_SECONDS:
         return skip("STALE_QUOTE")
@@ -105,6 +117,7 @@ def evaluate(symbol, now, candles, quote, tick):
     side, extreme, confirmed = setup
     long = side == 1
     edge, target, price = (mon.low, mon.high, quote.ask) if long else (mon.high, mon.low, quote.bid)
+    context = Setup(side, confirmed, extreme, edge, price)
     width = edge * D(cfg.BAND)
     after = [b for b in bars if b.end > confirmed]
     reclaim_close = bars[len(bars) - len(after) - 1].close
@@ -117,6 +130,8 @@ def evaluate(symbol, now, candles, quote, tick):
         return skip("RETEST_LATE")
     if not retest:
         return skip("WAIT_RETEST")
+    if live and (live.high >= levels.mid if long else live.low <= levels.mid):
+        return skip("TP1_TOUCHED")
     if any(side * (b.close - edge) < 0 for b in after if b.end > retest.end):
         return skip("LOST_BOUNDARY")
     if now - retest.end > cfg.ENTRY_SECONDS:
@@ -124,17 +139,23 @@ def evaluate(symbol, now, candles, quote, tick):
     rounding = ROUND_FLOOR if long else ROUND_CEILING
     inner = ((edge + side * width) / tick).to_integral_value(rounding=rounding) * tick
     lo, hi = sorted((inner, edge))
-    if not lo <= price <= hi:
-        return skip("OUT_OF_BAND")
+    wick = [b for b in after if b.end <= retest.end]
+    extreme = min(extreme, min(b.low for b in wick)) if long else max(extreme, max(b.high for b in wick))
+    context = context._replace(extreme=extreme)
     stop = (extreme / tick).to_integral_value(rounding=rounding) * tick - side * tick
     entry = (lo + hi) / 2
     risk, reward = side * (entry - stop), side * (target - entry)
     if risk <= 0 or reward < cfg.MIN_R * risk or side * (levels.mid - inner) <= 0:
         return skip("LOW_RR")
+    reference = min(hi, max(lo, price))
     for level in (previous.low, previous.high):
-        if side * (level - price) > 0 and side * (levels.mid - level) > 0:
+        if side * (level - reference) > 0 and side * (levels.mid - level) > 0:
             if rejected(bars[672:], level, side):
                 return skip("WEEKLY_REJECTION")
+    if not lo <= price <= hi:
+        return skip("WAIT_ENTRY_BAND")
+    if 2 * (quote.ask - quote.bid) > D(cfg.MAX_SPREAD) * (quote.ask + quote.bid):
+        return skip("WIDE_SPREAD")
     direction = "LONG" if long else "SHORT"
     expiry = datetime.fromtimestamp(retest.end + cfg.ENTRY_SECONDS, WITA)
     message = (
@@ -153,4 +174,4 @@ def evaluate(symbol, now, candles, quote, tick):
         f"- Lewat {expiry:%d/%m %H:%M} WITA\n\n"
         f"https://www.binance.com/en/futures/{symbol}"
     )
-    return Decision(direction, levels, message)
+    return Decision(direction, levels, message, context._replace(stop=stop))
