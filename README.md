@@ -152,7 +152,9 @@ Tabel baru paper_signals, paper_trades, paper_fills dibuat otomatis. Event sinya
 
 ### Strategy dan executor sebagai dua proses PM2
 
-Mode ini memakai database `telegram.sqlite` yang sama. Strategy worker menangani UTC CRT, watchlist, alert dan command. Setelah Telegram mengonfirmasi Entry Ready, strategy menulis event immutable ke outbox dalam transaksi status pengiriman. Executor membaca outbox SQLite WAL. Satu ID per simbol/minggu menjadi satu posisi pada journal lama. Status RECEIVED berarti event masih di antrean. Setelah dikonsumsi, status menjadi WAIT_FILL, OPEN, TP1_PARTIAL atau CLOSED. Terminal lain adalah REJECTED, EXPIRED, CANCELLED, UNVERIFIED. Alert lama dan posisi versi sebelumnya tetap menggunakan riwayat yang sama.
+Mode ini memakai database `telegram.sqlite` yang sama. Strategy worker mencatat retest dari candle 15m tertutup. Executor subscribe bookTicker untuk kandidat, termasuk yang belum mengirim alert. Quote segar divalidasi terhadap zona, spread, tick, R:R, fee, slippage, risiko dan depth. Event Entry Ready dan pekerjaan notifikasi disimpan atomik sebelum Telegram dihubungi. Thread pengiriman tersendiri membiarkan executor tetap berjalan ketika Telegram lambat atau gagal. Satu ID per simbol/minggu menjadi satu posisi pada journal lama. Setelah dikonsumsi, status menjadi WAIT_FILL, OPEN, TP1_PARTIAL atau CLOSED. Terminal lain adalah REJECTED, EXPIRED, CANCELLED, UNVERIFIED.
+
+PAPER_ENTRY_MODEL default market. Estimasi fill pasar memakai slippage lalu membulatkan ke tick secara konservatif. Fill di luar zona ditolak. Alternatif limit_ioc memakai bid atau ask yang benar-benar teramati dan jumlah dibatasi depth. Harga acuan alert, estimasi, dan fill akhir dicatat terpisah dalam alert/journal. Riwayat penolakan per sinyal tersimpan di entry_rejections dan alasan terakhir terlihat di /trade ID, termasuk sebelum kandidat menghasilkan transaksi. Harga yang terlihat di top-of-book tetap hanya proksi simulasi.
 
 Saat siap mengganti konfigurasi VPS, jalankan dari ~/futures/WickWatch.
 

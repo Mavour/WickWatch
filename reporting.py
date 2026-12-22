@@ -20,10 +20,15 @@ def number(value):
 
 
 def trade_detail(db, key):
+    rejection = db.execute("SELECT stamp,reason FROM entry_rejections WHERE id=? "
+                           "ORDER BY seq DESC LIMIT 1",(key,)).fetchone()
     row = db.execute("""SELECT symbol,side,sent_at,price,stop,tp1,tp2,status,entry,filled_at,
                      closed_at,risk,reason FROM paper_signals JOIN paper_trades USING(id)
                      WHERE id=?""", (key,)).fetchone()
     if not row:
+        if rejection:
+            return (f"<b>PAPER MODE · {escape(key)}</b>\n"
+                    f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}")
         return "Trade tidak ditemukan. Lihat /trades."
     symbol, side, sent, signal, stop, tp1, tp2, state, entry, filled, closed, risk, reason = row
     direction = {1: "LONG", -1: "SHORT"}.get(side, "—")
@@ -32,6 +37,8 @@ def trade_detail(db, key):
              f"Fill {stamp(filled)} · {number(entry)} USDT",
              f"SL {number(stop)} · TP1 {number(tp1)} · TP2 {number(tp2)}",
              f"Selesai {stamp(closed)}" + (f" · {escape(reason)}" if reason else "")]
+    if rejection:
+        lines.append(f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}")
     net = ledger(db, key)
     if state in ("OPEN", "TP1_PARTIAL", "CLOSED"):
         lines.append(f"Net tercatat {net:+.4f} USDT · {net/D(risk):+.2f}R")

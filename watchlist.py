@@ -82,6 +82,7 @@ def remove(db, symbol):
                    "AND phase IN ('DETECTED','WAITING','READY','TP1_HIT')", (symbol,))
         now = int(time.time())
         if signal_queue.get(db,"mode") == "split":
+            db.execute("DELETE FROM entry_candidates WHERE symbol=?",(symbol,))
             for key, in db.execute("SELECT signal_id FROM execution_events WHERE symbol=? "
                                    "AND kind='ENTRY_READY' AND consumed_at IS NULL",(symbol,)).fetchall():
                 signal_queue.put(db,key,symbol,"INVALIDATED",{"reason":"Dihapus dari watchlist"},now)

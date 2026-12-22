@@ -3,7 +3,7 @@
 from decimal import Decimal as D
 from typing import Protocol
 
-from risk import adjusted, limits, quantize_step, settings
+from risk import adjusted, executable_entry, limits, quantize_step, settings
 from strategy import STEP, WITA
 from datetime import datetime
 import signal_queue
@@ -91,6 +91,16 @@ def daily_blocked(db, now):
     return signal_queue.get(db,"daily_kill") == day_key
 
 
+def entry_budget(db):
+    current = equity(db)
+    open_rows = db.execute("SELECT entry,remaining,qty,risk FROM paper_trades "
+                           "WHERE status IN ('OPEN','TP1_PARTIAL')").fetchall()
+    reserved = sum((D(entry)*D(left) for entry,left,_,_ in open_rows),D(0))
+    open_risk = sum((D(risk)*D(left)/D(qty) for _,left,qty,risk in open_rows),D(0))
+    return (max(D(0),min(current*settings()[1],current*limits()[0]-open_risk)),
+            max(D(0),min(current,balance(db))-reserved))
+
+
 class PaperExecution:
     def accept(self, db, key, symbol, now, decision):
         setup, levels = decision.setup, decision.levels
@@ -133,15 +143,22 @@ class PaperExecution:
         if fresh and rules:
             fresh = now - quote.time <= 3
         if state in ("PENDING","WAIT_FILL"):
+            def reject(reason):
+                if rules:
+                    signal_queue.reject(db,key,now,reason,quote)
             if now > expires:
+                reject("EXPIRED")
                 return finish("EXPIRED" if state == "WAIT_FILL" else "MISSED", "Batas entry lewat sebelum fill")
             if decision.code in {"TP1_TOUCHED", "PRE_ENTRY_SL", "LOST_BOUNDARY", "RETEST_EXPIRED",
                                   "RETEST_LATE", "MONDAY_WITA", "RANGE_UNLOCKED"} or (
                     decision.setup and decision.setup.confirmed != confirmed):
+                reject(decision.code)
                 return finish("CANCELLED", decision.code)
             if not fresh or quote.time <= sent or not decision.message or decision.setup.confirmed != confirmed:
+                reject("STALE_QUOTE" if not fresh else decision.code if not decision.message else "ENTRY_LATENCY")
                 return
             if signal_queue.get(db,"paused",False):
+                reject("PAUSED")
                 return
             if (decision.setup.stop != stop or decision.levels.mid != tp1
                     or (decision.levels.high if side == 1 else decision.levels.low) != tp2):
@@ -149,15 +166,13 @@ class PaperExecution:
             _, risk_fraction, _, fee, slip, rate = settings()
             entry = adjusted(quote.ask if side == 1 else quote.bid, side, slip)
             if rules:
-                total_risk, _, depth, latency = limits()
+                latency = limits()[3]
                 if db.execute("SELECT 1 FROM execution_events WHERE signal_id=? AND "
                               "kind IN ('INVALIDATED','EXPIRED')",(key,)).fetchone():
                     return finish("CANCELLED","Setup dibatalkan oleh strategy worker")
                 if quote.time < sent + latency:
+                    reject("ENTRY_LATENCY")
                     return
-                if quote.bid % rules.tick or quote.ask % rules.tick:
-                    return finish("UNVERIFIED", "Quote tidak cocok dengan tick size")
-                entry = quantize_step(entry,rules.tick,up=side==1)
                 s = decision.setup
                 original = db.execute("SELECT payload FROM execution_events WHERE signal_id=? "
                                       "AND kind='ENTRY_READY'",(key,)).fetchone()
@@ -167,37 +182,28 @@ class PaperExecution:
                     upper = min(s.entry_max,D(event["entry_max"]))
                 else:
                     lower,upper = s.entry_min,s.entry_max
-                spread = 2 * (quote.ask-quote.bid)/(quote.ask+quote.bid)
-                if (not lower <= entry <= upper or spread > D(config.MAX_SPREAD)
-                        or side*(tp2-entry) < config.MIN_R*side*(entry-stop)):
-                    return
                 if db.execute("SELECT 1 FROM paper_trades JOIN paper_signals USING(id) "
                               "WHERE symbol=? AND status IN ('OPEN','TP1_PARTIAL')",(symbol,)).fetchone():
                     return finish("REJECTED","Sudah ada posisi untuk aset ini")
-            stop_fill = adjusted(stop, -side, slip)
-            if rules:
-                stop_fill = quantize_step(stop_fill,rules.tick,up=side==-1)
-            per_unit = side * (entry - stop_fill) + fee * (entry + stop_fill)
-            cash = balance(db)
-            reserved = sum((D(p)*D(q) for p,q in db.execute(
-                "SELECT entry,remaining FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL')")), D(0))
-            qty = min(cash * risk_fraction / per_unit, (cash - reserved) / (entry*(1+fee)))
-            if rules:
-                current = equity(db)
                 if daily_blocked(db,now):
                     return finish("REJECTED","Batas rugi harian paper tercapai")
-                open_risk = sum((D(r)*D(left)/D(q) for r,left,q in db.execute(
-                    "SELECT risk,remaining,qty FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL')")),D(0))
-                desired = min(qty,current*risk_fraction/per_unit,
-                              (current*total_risk-open_risk)/per_unit,
-                              (current-reserved)/(entry*(1+fee)))
-                if desired <= 0:
+                budget,cash = entry_budget(db)
+                if budget <= 0 or cash <= 0:
                     return finish("REJECTED","Batas modal atau risiko portofolio")
-                visible = (quote.ask_qty if side == 1 else quote.bid_qty)*depth
-                qty = quantize_step(min(desired,visible),rules.step)
-                half = quantize_step(qty/2,rules.step)
-                if half < rules.minimum or half*tp1 < rules.notional or qty*entry < rules.notional:
+                checked_entry = executable_entry(quote,now,s._replace(entry_min=lower,entry_max=upper,
+                    expires=expires),tp2,rules.tick,rules=rules,risk_budget=budget,cash=cash)
+                if checked_entry.reason != "OK":
+                    reject(checked_entry.reason)
                     return
+                entry,qty,per_unit = checked_entry.price,checked_entry.quantity,checked_entry.loss_per_unit
+                desired = min(budget/per_unit,cash/(entry*(1+fee)))
+            else:
+                stop_fill = adjusted(stop,-side,slip)
+                per_unit = side*(entry-stop_fill)+fee*(entry+stop_fill)
+                cash = balance(db)
+                reserved = sum((D(p)*D(q) for p,q in db.execute(
+                    "SELECT entry,remaining FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL')")),D(0))
+                qty = min(cash*risk_fraction/per_unit,(cash-reserved)/(entry*(1+fee)))
             if qty <= 0:
                 return finish("MISSED", "Modal virtual tersedia tidak cukup")
             cost = entry * qty * fee

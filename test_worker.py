@@ -76,7 +76,72 @@ def test_queue_restart_depth_and_exits(tmp_path,short,monkeypatch):
     sent = Mock(return_value=55)
     paper_worker.flush_notices(db,sent)
     paper_worker.flush_notices(db,sent)
-    assert sent.call_count == 3 and "PAPER MODE" in sent.call_args.args[0]
+    assert sent.call_count == 4 and "PAPER MODE" in sent.call_args.args[0]
+
+
+def test_hype_dec23_market_slippage_and_limit_ioc(monkeypatch):
+    from risk import executable_entry
+    from strategy import Setup
+    now = MON + 9*DAY + 9*3600
+    rules = Rules(D(".001"),D(".01"),D(".01"),D("5"))
+    setup = Setup(1,now-900,D("63.380"),D("64.100"),D("64.291"),D("63.379"),
+                  now+4500,now-1,D("64.100"),D("64.292"))
+    book = Book(D("64.290"),D("64.291"),now,D(10),D(10),91)
+    monkeypatch.setenv("PAPER_SLIPPAGE",".0002")
+    raw = executable_entry(book,now,setup,D("68.369"),rules.tick,rules=rules,model="market")
+    assert raw.reason == "SLIPPAGE_OUTSIDE_ZONE" and raw.price == D("64.304")
+    ioc = executable_entry(book,now,setup,D("68.369"),rules.tick,rules=rules,model="limit_ioc")
+    assert ioc.reason == "OK" and ioc.price == D("64.291") and ioc.quantity == D("2.50")
+    for quote,reason in (
+        (Book(book.bid,book.ask,now,D(10),D(".01"),92),"LOW_DEPTH"),
+        (Book(book.bid,D("64.293"),now,D(10),D(10),93),"PRICE_OUTSIDE_ZONE"),
+        (Book(book.bid,book.ask,setup.retest,D(10),D(10),94),"QUOTE_BEFORE_RETEST"),
+    ):
+        assert executable_entry(quote,now,setup,D("68.369"),rules.tick,
+                                rules=rules,model="limit_ioc").reason == reason
+    short = setup._replace(side=-1,stop=D("65"),entry_min=D("64.290"),entry_max=D("64.48"))
+    assert executable_entry(book,now,short,D(60),rules.tick,rules=rules).reason == "SLIPPAGE_OUTSIDE_ZONE"
+    assert executable_entry(book,now,short,D(60),rules.tick,rules=rules,model="limit_ioc").price == book.bid
+
+
+def test_prealert_subscription_and_telegram_failure():
+    db = bot.database(":memory:")
+    bars,book,decision = sample()
+    key = f"METUSDT:{bot.monday(book.time)}"
+    with db:
+        signal_queue.candidate(db,key,"METUSDT",book.time,decision,bot.INVALID_ENTRY)
+    assert db.execute("SELECT symbol FROM entry_candidates").fetchone() == ("METUSDT",)
+    assert db.execute("SELECT COUNT(*) FROM execution_events").fetchone() == (0,)
+    evaluate_worker(db,bars,book)
+    assert "QUOTE_BEFORE_RETEST" in bot.reporting.trade_detail(db,key)
+    ready = Book(book.bid,book.ask,book.time+2,D(5),D(5),2)
+    evaluate_worker(db,bars,ready)
+    evaluate_worker(db,bars,ready)
+    assert db.execute("SELECT COUNT(*) FROM execution_events WHERE kind='ENTRY_READY'").fetchone() == (1,)
+    assert db.execute("SELECT COUNT(*) FROM deliveries").fetchone() == (0,)
+    notifier = Mock(side_effect=TimeoutError())
+    paper_worker.flush_notices(db,notifier)
+    assert db.execute("SELECT status FROM deliveries").fetchone() == ("UNKNOWN",)
+    eligible = Book(book.bid,book.ask,book.time+4,D(5),D(5),3)
+    assert evaluate_worker(db,bars,eligible)[0][1] == "FILLED"
+    assert not evaluate_worker(db,bars,eligible)
+    assert db.execute("SELECT COUNT(*) FROM paper_fills").fetchone() == (1,)
+
+
+def test_split_worker_registers_retest_without_requesting_quote(monkeypatch):
+    db = bot.database(":memory:")
+    bars,book,_ = sample()
+    monkeypatch.setattr(bot.time,"time",lambda:book.time)
+    market = Mock(return_value={"serverTime":book.time*1000})
+    monkeypatch.setattr(bot,"market",market)
+    generation = db.execute("SELECT generation FROM watchlist WHERE symbol='METUSDT'").fetchone()[0]
+    send = Mock()
+    result = bot.run_symbol(db,send,"METUSDT",generation,{"METUSDT":bars},
+                           lambda: {"METUSDT":RULES.tick},split=True)
+    assert result == "WAIT_EXECUTABLE"
+    market.assert_called_once_with("v1/time")
+    send.assert_not_called()
+    assert db.execute("SELECT symbol,retest FROM entry_candidates").fetchone() == ("METUSDT",book.time)
 
 
 def test_stale_wide_pause_and_expiry():

@@ -7,17 +7,18 @@ import time
 
 import bot
 import config
-from paper import PaperExecution
+from paper import PaperExecution, entry_budget
+from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
 import signal_queue
-from strategy import STEP, Decision, evaluate
+from strategy import STEP, Decision, evaluate, monday
 
 
-def snapshot(symbol, rules, feed, now, cache):
+def snapshot(symbol, rules, feed, now, cache, current=None):
     closed = cache.get(symbol)
     if not closed or closed[-1].end != now//STEP*STEP:
         closed = bot.history(symbol,now,cache)
-    live = bot.live_bar(symbol,now)
+    live = current if current is not None else bot.live_bar(symbol,now)
     book = feed.quote(symbol,now)
     source = "WS"
     if book is None:
@@ -27,28 +28,62 @@ def snapshot(symbol, rules, feed, now, cache):
 
 
 def process(db, symbol, rules, now, bars, live, book, execution):
-    decision = evaluate(symbol,now,bars,book,rules.tick,live=live)
+    decision = evaluate(symbol,now,bars,book,rules.tick,live=live,rules=rules)
+    key = f"{symbol}:{monday(now)}"
     with db:
+        db.execute("BEGIN IMMEDIATE")
+        candidate = db.execute("SELECT reclaim,retest,expires FROM entry_candidates "
+                               "JOIN watchlist USING(symbol) WHERE id=?",(key,)).fetchone()
+        if decision.setup and decision.code == "PRE_ENTRY_SL":
+            db.execute("INSERT OR IGNORE INTO pre_entry_veto VALUES (?,?)",(symbol,decision.setup.confirmed))
+        if decision.setup and db.execute("SELECT 1 FROM pre_entry_veto WHERE symbol=? AND confirmed=?",
+                                         (symbol,decision.setup.confirmed)).fetchone():
+            decision = Decision("PRE_ENTRY_SL",decision.levels,setup=decision.setup)
+        if candidate:
+            promote(db,key,symbol,now,book,rules,decision,candidate)
         signal_queue.validation_event(db,symbol,now,decision,bot.INVALID_ENTRY)
     signal_queue.consume(db,now)
     return execution.advance(db,symbol,now,decision,bars,book,live,rules)
 
 
+def promote(db,key,symbol,now,book,rules,decision,candidate):
+    reclaim,retest,expires = candidate
+    setup = decision.setup
+    if now > expires or (setup and setup.confirmed != reclaim) or decision.code in bot.INVALID_ENTRY:
+        signal_queue.reject(db,key,now,"EXPIRED" if now > expires else decision.code,book)
+        db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
+        return
+    if not decision.message or setup.retest != retest:
+        signal_queue.reject(db,key,now,decision.code,book)
+        return
+    budget,cash = entry_budget(db)
+    target = decision.levels.high if setup.side == 1 else decision.levels.low
+    check = executable_entry(book,now,setup,target,rules.tick,rules=rules,risk_budget=budget,cash=cash)
+    if check.reason != "OK":
+        signal_queue.reject(db,key,now,check.reason,book)
+        return
+    signal_queue.publish(db,key,symbol,now,decision)
+    db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
+
+
 def flush_notices(db, send):
     for key, trade, event, note in db.execute(
             "SELECT id,trade_id,event,note FROM execution_notices WHERE done=0 ORDER BY rowid LIMIT 10").fetchall():
-        name = event.split(":")[0]
-        icon = {"TP1":"🎯","TP2":"🎯","SL":"🛑","FILLED":"🧾"}.get(name,"⚠️")
-        detail = bot.reporting.trade_detail(db,trade)
-        bot.deliver(db,key,f"<b>{icon} PAPER MODE · {name}</b>\n{escape(note)}\n\n{detail}",send)
+        if event == "ENTRY_READY":
+            bot.deliver(db,key,note,send)
+        else:
+            name = event.split(":")[0]
+            icon = {"TP1":"🎯","TP2":"🎯","SL":"🛑","FILLED":"🧾"}.get(name,"⚠️")
+            detail = bot.reporting.trade_detail(db,trade)
+            bot.deliver(db,key,f"<b>{icon} PAPER MODE · {name}</b>\n{escape(note)}\n\n{detail}",send)
         with db:
             db.execute("UPDATE execution_notices SET done=1 WHERE id=?",(key,))
 
 
-def run(db, feed, send):
+def run(db, feed):
     execution = PaperExecution()
     rules, cache, refresh, sync_at, offset = {}, {}, 0, 0, 0
-    due = {}
+    due, seen, current = {}, {}, {}
     while True:
         wall = time.time()
         now = int(wall+offset)
@@ -57,7 +92,8 @@ def run(db, feed, send):
         signal_queue.consume(db,now)
         symbols = [r[0] for r in db.execute(
             "SELECT DISTINCT symbol FROM paper_signals JOIN paper_trades USING(id) "
-            "WHERE status IN ('PENDING','WAIT_FILL','OPEN','TP1_PARTIAL')")]
+            "WHERE status IN ('PENDING','WAIT_FILL','OPEN','TP1_PARTIAL') "
+            "UNION SELECT symbol FROM entry_candidates")]
         feed.subscribe(symbols)
         health = signal_queue.get(db,"health",{})
         health.update(worker=int(wall), ws=feed.connected.copy(),
@@ -76,10 +112,19 @@ def run(db, feed, send):
             for symbol in symbols:
                 if symbol not in rules or wall < due.get(symbol,0):
                     continue
-                due[symbol] = wall+2
                 try:
                     estimate = int(time.time()+offset)
-                    bars,live,book,source = snapshot(symbol,rules[symbol],feed,estimate,cache)
+                    incoming = feed.quote(symbol,estimate)
+                    if incoming and seen.get(symbol) == incoming:
+                        continue
+                    due[symbol] = wall+(0.25 if incoming else 2)
+                    saved = current.get(symbol)
+                    reusable = (saved and saved[1].end == (estimate//STEP+1)*STEP
+                                and wall-saved[0] < 1 and incoming and feed.connected["market"])
+                    bars,live,book,source = snapshot(symbol,rules[symbol],feed,estimate,cache,
+                                                     saved[1] if reusable else None)
+                    if not reusable:
+                        current[symbol] = (wall,live)
                     now = int(time.time()+offset)
                     if now//STEP != estimate//STEP:
                         continue
@@ -88,6 +133,7 @@ def run(db, feed, send):
                     if wick and wick[0] == now//STEP:
                         live = live._replace(low=min(live.low,wick[1]),high=max(live.high,wick[2]))
                     process(db,symbol,rules[symbol],now,bars,live,book,execution)
+                    seen[symbol] = book if source == "WS" else None
                     health.update(source=source,last_quote=book.time)
                 except bot.DATA_ERRORS as exc:
                     due[symbol] = wall+10
@@ -96,8 +142,20 @@ def run(db, feed, send):
             health["error"] = type(exc).__name__
         with db:
             signal_queue.set_value(db,"health",health)
-        flush_notices(db,send)
-        time.sleep(1)
+        feed.changed.wait(0.25)
+        feed.changed.clear()
+
+
+def notify_loop(path, send, stop):
+    import sqlite3
+    from contextlib import closing
+    with closing(sqlite3.connect(path,timeout=10)) as db:
+        while not stop.is_set():
+            try:
+                flush_notices(db,send)
+            except sqlite3.OperationalError as exc:
+                print("Paper notice database:",type(exc).__name__)
+            stop.wait(0.5)
 
 
 def main():
@@ -127,7 +185,9 @@ def main():
             print("PAPER MODE · REST METUSDT; WebSocket unconfirmed",book)
             return
         with bot.database(args.db) as db:
-            run(db,feed,bot.telegram_sender())
+            threading.Thread(target=notify_loop,args=(args.db,bot.telegram_sender(),feed.stop),
+                             daemon=True).start()
+            run(db,feed)
     finally:
         feed.stop.set()
 

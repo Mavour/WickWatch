@@ -68,6 +68,7 @@ class PublicFeed:
         self.trade_wicks = {}
         self.connected = {"public": False, "market": False}
         self.stop = threading.Event()
+        self.changed = threading.Event()
 
     def subscribe(self, symbols):
         with self.lock:
@@ -83,6 +84,7 @@ class PublicFeed:
                 old = self.books.get(symbol)
                 if old is None or book.sequence > old.sequence:
                     self.books[symbol] = book
+                    self.changed.set()
             elif item.get("e") == "aggTrade" and item["T"] >= self.trades.get(symbol,0):
                 self.trades[symbol] = item["T"]
                 price = D(item["p"])

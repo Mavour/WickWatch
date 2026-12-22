@@ -13,6 +13,13 @@ CREATE INDEX IF NOT EXISTS execution_pending ON execution_events(consumed_at,rec
 CREATE TABLE IF NOT EXISTS execution_kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS execution_notices(
  id TEXT PRIMARY KEY, trade_id TEXT, event TEXT, note TEXT, done INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS entry_candidates(
+ id TEXT PRIMARY KEY, symbol TEXT NOT NULL, reclaim INTEGER NOT NULL,
+ retest INTEGER NOT NULL, expires INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS entry_rejections(
+ seq INTEGER PRIMARY KEY, id TEXT NOT NULL, stamp INTEGER NOT NULL,
+ quote_id INTEGER NOT NULL, reason TEXT NOT NULL, UNIQUE(id,stamp,quote_id,reason));
+CREATE INDEX IF NOT EXISTS entry_rejections_id ON entry_rejections(id,seq DESC);
 CREATE TRIGGER IF NOT EXISTS execution_event_immutable BEFORE UPDATE OF
  event_id,signal_id,symbol,kind,payload,recorded_at ON execution_events
  BEGIN SELECT RAISE(ABORT,'immutable execution event'); END;
@@ -20,9 +27,29 @@ CREATE TRIGGER IF NOT EXISTS execution_event_immutable BEFORE UPDATE OF
 
 
 def put(db, signal_id, symbol, kind, data, now):
-    db.execute("INSERT OR IGNORE INTO execution_events VALUES (?,?,?,?,?,?,NULL)",
+    return db.execute("INSERT OR IGNORE INTO execution_events VALUES (?,?,?,?,?,?,NULL)",
                (f"{signal_id}:{kind}", signal_id, symbol, kind,
-                json.dumps(data, sort_keys=True, default=str), now))
+                json.dumps(data, sort_keys=True, default=str), now)).rowcount
+
+
+def reject(db, key, now, reason, quote=None):
+    db.execute("INSERT OR IGNORE INTO entry_rejections(id,stamp,quote_id,reason) VALUES (?,?,?,?)",
+               (key,now,getattr(quote,"sequence",0) or getattr(quote,"time",0),reason))
+
+
+def candidate(db, key, symbol, now, decision, invalid):
+    setup = decision.setup
+    if decision.code in invalid:
+        if db.execute("DELETE FROM entry_candidates WHERE id=?",(key,)).rowcount:
+            reject(db,key,now,"EXPIRED" if decision.code=="RETEST_EXPIRED" else decision.code)
+        return
+    if setup and setup.retest is not None and now <= setup.expires and decision.code != "LOW_RR" and not db.execute(
+            "SELECT 1 FROM execution_events WHERE event_id=? UNION ALL SELECT 1 FROM paper_signals WHERE id=?",
+            (key+":ENTRY_READY",key)).fetchone():
+        db.execute("INSERT INTO entry_candidates VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE "
+                   "SET reclaim=excluded.reclaim,retest=excluded.retest,expires=excluded.expires "
+                   "WHERE excluded.reclaim>entry_candidates.reclaim",
+                   (key,symbol,setup.confirmed,setup.retest,setup.expires))
 
 
 def get(db, key, default=None):
@@ -46,7 +73,21 @@ class SignalPublisher:
                      entry_max=s.entry_max, stop_loss=s.stop, tp1=decision.levels.mid, tp2=target,
                      rr_gross=gross, rr_net=net_rr(s.quote,s.stop,target,s.side),
                      reclaim_timestamp=s.confirmed, retest_timestamp=s.retest)
-        put(db, key, symbol, "ENTRY_READY", event, now)
+        return put(db, key, symbol, "ENTRY_READY", event, now)
+
+
+def publish(db, key, symbol, now, decision):
+    if db.execute("SELECT 1 FROM paper_signals WHERE id=? UNION ALL "
+                  "SELECT 1 FROM deliveries WHERE id=?",(key,key)).fetchone():
+        return False
+    if not SignalPublisher().accept(db,key,symbol,now,decision):
+        return False
+    db.execute("INSERT OR IGNORE INTO alert_info VALUES (?,?,?,?,?,1,0)",
+               (key,symbol,now,decision.code,decision.setup.confirmed))
+    db.execute("INSERT INTO execution_notices(id,trade_id,event,note) VALUES (?,?,'ENTRY_READY',?)",
+               (key,key,decision.message))
+    db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
+    return True
 
 
 def validation_event(db, symbol, now, decision, invalid_codes):
@@ -65,6 +106,9 @@ def validation_event(db, symbol, now, decision, invalid_codes):
 def consume(db, now):
     with db:
         db.execute("BEGIN IMMEDIATE")
+        for key, in db.execute("SELECT id FROM entry_candidates WHERE expires<?",(now,)).fetchall():
+            reject(db,key,now,"EXPIRED")
+            db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         rows = db.execute("SELECT event_id,kind,payload,recorded_at,signal_id FROM execution_events "
                           "WHERE consumed_at IS NULL ORDER BY recorded_at,rowid").fetchall()
         for event_id, kind, payload, at, key in rows:
@@ -87,5 +131,6 @@ def consume(db, now):
 def terminate_pending(db,key,status,now,reason):
     if db.execute("UPDATE paper_trades SET status=?,closed_at=?,reason=? WHERE id=? "
                   "AND status IN ('WAIT_FILL','PENDING')",(status,now,reason,key)).rowcount:
+        reject(db,key,now,"EXPIRED" if status == "EXPIRED" else reason)
         db.execute("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",
                    (f"paper:{key}:{status}",key,status,reason))

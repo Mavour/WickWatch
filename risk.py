@@ -3,6 +3,8 @@
 import os
 from decimal import Decimal as D
 from decimal import ROUND_FLOOR, ROUND_CEILING
+from typing import NamedTuple
+import config
 
 
 def setting(name, default):
@@ -44,3 +46,56 @@ def net_rr(entry, stop, target, side):
         exit_price = adjusted(exit_quote, -side, slip)
         return side * (exit_price - fill) - fee * (exit_price + fill)
     return net(target) / -net(stop)
+
+
+class EntryCheck(NamedTuple):
+    reason: str
+    price: D | None = None
+    quantity: D | None = None
+    loss_per_unit: D | None = None
+
+
+def executable_entry(quote, now, setup, target, tick, *, rules=None,
+                     qty_limit=None, risk_budget=None, cash=None, model=None):
+    """A single pricing and liquidity check for alert and fill."""
+    if now > setup.expires:
+        return EntryCheck("EXPIRED")
+    if not quote or not 0 <= now-quote.time <= (3 if rules else config.QUOTE_MAX_SECONDS):
+        return EntryCheck("STALE_QUOTE")
+    if rules and quote.time <= setup.retest:
+        return EntryCheck("QUOTE_BEFORE_RETEST")
+    if not 0 < quote.bid <= quote.ask or quote.bid % tick or quote.ask % tick:
+        return EntryCheck("BAD_DATA")
+    side = setup.side
+    reference = quote.ask if side == 1 else quote.bid
+    if not setup.entry_min <= reference <= setup.entry_max:
+        return EntryCheck("PRICE_OUTSIDE_ZONE")
+    if 2*(quote.ask-quote.bid) > D(config.MAX_SPREAD)*(quote.ask+quote.bid):
+        return EntryCheck("WIDE_SPREAD")
+    _, _, _, fee, slip, _ = settings()
+    mode = model or os.getenv("PAPER_ENTRY_MODEL","market")
+    if mode not in ("market","limit_ioc"):
+        raise ValueError("PAPER_ENTRY_MODEL must be market or limit_ioc")
+    entry = reference
+    if rules and mode == "market":
+        entry = quantize_step(adjusted(reference,side,slip),tick,up=side==1)
+    if not setup.entry_min <= entry <= setup.entry_max:
+        return EntryCheck("SLIPPAGE_OUTSIDE_ZONE",entry)
+    risk = side*(entry-setup.stop)
+    reward = side*(target-entry)
+    stop_fill = quantize_step(adjusted(setup.stop,-side,slip),tick,up=side==-1)
+    loss = side*(entry-stop_fill)+fee*(entry+stop_fill)
+    net_target = adjusted(target,-side,slip)
+    if risk <= 0 or reward < config.MIN_R*risk or (
+            rules and side*(net_target-entry)-fee*(net_target+entry) <= 0):
+        return EntryCheck("LOW_RR",entry)
+    if not rules:
+        return EntryCheck("OK",entry,loss_per_unit=loss)
+    depth = (quote.ask_qty if side == 1 else quote.bid_qty)*limits()[2]
+    if risk_budget is not None:
+        qty_limit = min(risk_budget/loss,cash/(entry*(1+fee)))
+    qty = quantize_step(min(depth,qty_limit) if qty_limit is not None else depth,rules.step)
+    half = quantize_step(qty/2,rules.step)
+    if half < rules.minimum or half*entry < rules.notional:
+        return EntryCheck("LOW_DEPTH",entry,qty,loss)
+    return EntryCheck("OK",entry,qty,loss)

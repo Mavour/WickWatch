@@ -406,6 +406,12 @@ def record(db, symbol, now, decision, last, send, *, bars=(), summary=False, exe
         if tuple(map(D, saved)) != decision.levels:
             code = "RANGE_CHANGED"
     if not summary and code not in UNHEALTHY:
+        if isinstance(execution, signal_queue.SignalPublisher) and decision.message and code == decision.code:
+            with db:
+                if not signal_queue.publish(db, f"{symbol}:{week}", symbol, now, decision):
+                    code = "DUPLICATE"
+                db.execute("INSERT INTO decisions VALUES (?,?,?,?)", (symbol, now, code, last))
+            return code
         def notify(key, text, reserve):
             alert = None
             if key == f"{symbol}:{week}":
@@ -471,13 +477,15 @@ def live_bar(symbol, now):
     return bar
 
 
-def assess(symbol, tick, cache):
+def assess(symbol, tick, cache, *, structure_only=False):
     server = market("v1/time")["serverTime"] // 1000
     if abs(server - int(time.time())) > 5:
         return server, [], Decision("CLOCK_SKEW"), None
     bars = cache.get(symbol)
     if not bars or bars[-1].end != server // STEP * STEP:
         bars = history(symbol, server, cache)
+    if structure_only:
+        return server,bars,evaluate(symbol,server,bars,None,tick),None
     book = market("v1/ticker/bookTicker", symbol=symbol)
     quote = book_quote(book)
     now = market("v1/time")["serverTime"] // 1000
@@ -519,7 +527,8 @@ def run_symbol(db, send, symbol, generation, cache, sizes, split=False):
         contracts = sizes()
         if symbol not in contracts and not cache and sizes is not ticks:
             contracts = ticks()
-        now, bars, decision, quote = assess(symbol, contracts[symbol], cache)
+        now, bars, decision, quote = (assess(symbol,contracts[symbol],cache,structure_only=True)
+                                      if split else assess(symbol,contracts[symbol],cache))
         if not split and quote and db.execute("SELECT 1 FROM paper_trades JOIN paper_signals USING(id) "
                                 "WHERE symbol=? AND status='OPEN'", (symbol,)).fetchone():
             paper_live = live_bar(symbol, now)
@@ -545,13 +554,15 @@ def run_symbol(db, send, symbol, generation, cache, sizes, split=False):
                 decision = Decision("PRE_ENTRY_SL", decision.levels, setup=decision.setup)
         if split:
             with db:
+                signal_queue.candidate(db,f"{symbol}:{monday(now)}",symbol,now,decision,INVALID_ENTRY)
                 signal_queue.validation_event(db,symbol,now,decision,INVALID_ENTRY)
         elif send is not print:
             advance_paper(db, symbol, now, decision, bars, quote, send, paper_live)
         if decision.message and int(time.time()) - now > 5:
             decision = Decision("STALE_QUOTE")
-        execution = signal_queue.SignalPublisher() if split else paper
-        code = record(db, symbol, now, decision, last, send, bars=bars, execution=execution)
+        if split and decision.message:
+            decision = Decision("WAIT_EXECUTABLE",decision.levels,setup=decision.setup)
+        code = record(db, symbol, now, decision, last, send, bars=bars, execution=paper,summary=split)
         pending = code in UNHEALTHY
         prefix = f"{symbol}:{monday(now)}"
         already_notified = db.execute("SELECT 1 FROM deliveries WHERE id IN (?,?) AND status='SENT'",
@@ -711,19 +722,19 @@ def main():
         if args.telegram or args.once:
             parser.error("Replay hanya offline")
         return replay(args.replay)
+    if args.telegram and args.once:
+        parser.error("Gunakan worker paper untuk mode Telegram, atau --once untuk dry run.")
     send = telegram_sender() if args.telegram else print
     db = database("telegram.sqlite" if args.telegram else "dry-run.sqlite")
     if args.once:
         return cycle(db, send, once=True)
-    if args.split_paper or send is not print:
+    split = args.split_paper or args.telegram
+    if split:
         with db:
-            if args.split_paper:
-                signal_queue.set_value(db,"mode","split")
-            elif signal_queue.get(db,"mode") == "split":
-                parser.error("Database sudah memakai split paper. Jalankan dengan --split-paper.")
+            signal_queue.set_value(db,"mode","split")
     if args.telegram and os.environ["TELEGRAM_CHAT_ID"].strip().isdecimal():
         threading.Thread(target=listen_status, args=(send,), daemon=True).start()
-    if args.split_paper:
+    if split:
         monitor(db, send, split=True)
     else:
         monitor(db, send)

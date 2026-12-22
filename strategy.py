@@ -3,7 +3,7 @@ from decimal import Decimal as D, ROUND_FLOOR, ROUND_CEILING
 from typing import NamedTuple
 
 import config as cfg
-from risk import net_rr
+from risk import executable_entry, net_rr
 
 WITA = timezone(timedelta(hours=8))
 STEP, DAY = 900, 86400
@@ -92,7 +92,7 @@ def rejected(bars, level, side):
     return blocked
 
 
-def evaluate(symbol, now, candles, quote, tick, *, live=None):
+def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None):
     local = datetime.fromtimestamp(now, WITA)
     week = monday(now)
     bars = [b for b in candles if b.end <= now]
@@ -112,16 +112,15 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
     def skip(code):
         return Decision(code, levels, setup=context)
 
-    if not 0 <= now - quote.time <= cfg.QUOTE_MAX_SECONDS:
-        return skip("STALE_QUOTE")
-    if not 0 < quote.bid <= quote.ask or mon.high <= mon.low:
+    if (quote and not 0 < quote.bid <= quote.ask) or mon.high <= mon.low:
         return skip("BAD_DATA")
     setup, reason = latest_reclaim(bars[768:], levels)
     if not setup:
         return skip(reason)
     side, extreme, confirmed = setup
     long = side == 1
-    edge, target, price = (mon.low, mon.high, quote.ask) if long else (mon.high, mon.low, quote.bid)
+    edge, target = (mon.low, mon.high) if long else (mon.high, mon.low)
+    price = (quote.ask if long else quote.bid) if quote else edge
     context = Setup(side, confirmed, extreme, edge, price)
     width = edge * D(cfg.BAND)
     after = [b for b in bars if b.end > confirmed]
@@ -151,8 +150,9 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
     context = context._replace(stop=stop, expires=retest.end + cfg.ENTRY_SECONDS,
                                retest=retest.end, entry_min=lo, entry_max=hi)
     subsequent = [b for b in after if b.end > retest.end] + ([live] if live else [])
-    exit_quote = quote.bid if long else quote.ask
-    if side * (exit_quote - stop) <= 0 or any(
+    exit_quote = (quote.bid if long else quote.ask) if quote else None
+    if (quote and 0 <= now-quote.time <= (3 if rules else cfg.QUOTE_MAX_SECONDS)
+            and (not rules or quote.time > retest.end) and side*(exit_quote-stop) <= 0) or any(
             b.low <= stop if long else b.high >= stop for b in subsequent):
         return skip("PRE_ENTRY_SL")
     entry = min(hi, max(lo, price))
@@ -161,23 +161,25 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
     if (side * (target - best) < cfg.MIN_R * side * (best - stop)
             or side * (levels.mid - inner) <= 0):
         return skip("LOW_RR")
+    if quote is None:
+        return skip("WAIT_EXECUTABLE")
     reference = min(hi, max(lo, price))
     for level in (previous.low, previous.high):
         if side * (level - reference) > 0 and side * (levels.mid - level) > 0:
             if rejected(bars[672:], level, side):
                 return skip("WEEKLY_REJECTION")
-    if not lo <= price <= hi:
-        return skip("WAIT_ENTRY_BAND")
-    if risk <= 0 or reward < cfg.MIN_R * risk:
-        return skip("LOW_RR_QUOTE")
-    if 2 * (quote.ask - quote.bid) > D(cfg.MAX_SPREAD) * (quote.ask + quote.bid):
-        return skip("WIDE_SPREAD")
+    checked = executable_entry(quote,now,context,target,tick,rules=rules)
+    if checked.reason != "OK":
+        legacy = {"PRICE_OUTSIDE_ZONE":"WAIT_ENTRY_BAND","LOW_RR":"LOW_RR_QUOTE"}
+        return skip(checked.reason if rules else legacy.get(checked.reason,checked.reason))
     direction = "LONG" if long else "SHORT"
     expiry = datetime.fromtimestamp(retest.end + cfg.ENTRY_SECONDS, WITA)
+    execution_line = (f"Estimasi fill paper: {checked.price:f} USDT\n" if rules else "")
     message = (
         f"[{symbol}] {direction} | Monday CRT\n"
         f"{local:%d/%m/%Y %H:%M:%S} WITA\n\n"
         f"PRICE TO ENTER: {price:f} USDT ({'ask' if long else 'bid'})\n"
+        f"{execution_line}"
         f"Zona valid: {lo:f} - {hi:f} USDT\n"
         f"SL: {stop:f} USDT\n"
         f"TP1: {levels.mid:f} USDT ({side*(levels.mid/price-1):+.2%})\n"
