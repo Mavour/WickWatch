@@ -150,6 +150,35 @@ Modal awal 100 USDT, risiko 1%, tanpa leverage pada sizing. Ukuran dibatasi risi
 
 Tabel baru paper_signals, paper_trades, paper_fills dibuat otomatis. Event sinyal terkirim tidak bisa diubah. Harga acuan alert dan harga fill dicatat terpisah.
 
+### Strategy dan executor sebagai dua proses PM2
+
+Mode ini memakai database `telegram.sqlite` yang sama. Strategy worker menangani UTC CRT, watchlist, alert dan command. Setelah Telegram mengonfirmasi Entry Ready, strategy menulis event immutable ke outbox dalam transaksi status pengiriman. Executor membaca outbox SQLite WAL. Satu ID per simbol/minggu menjadi satu posisi pada journal lama. Status RECEIVED berarti event masih di antrean. Setelah dikonsumsi, status menjadi WAIT_FILL, OPEN, TP1_PARTIAL atau CLOSED. Terminal lain adalah REJECTED, EXPIRED, CANCELLED, UNVERIFIED. Alert lama dan posisi versi sebelumnya tetap menggunakan riwayat yang sama.
+
+Saat siap mengganti konfigurasi VPS, jalankan dari ~/futures/WickWatch.
+
+```bash
+git pull --ff-only origin main
+.venv/bin/python -m pip install -r requirements-paper.txt
+.venv/bin/python -m pytest -q
+.venv/bin/python paper_worker.py --probe
+```
+
+Probe memeriksa data publik tanpa membuka journal atau terhubung ke Telegram. Setelah hasil tes dan koneksi diterima, buat backup SQLite dan ganti proses PM2 lama. Hentikan juga unit systemd WickWatch lama jika masih aktif.
+
+```bash
+sqlite3 telegram.sqlite ".backup 'telegram-pre-split-$(date +%Y%m%d-%H%M%S).sqlite'"
+pm2 delete wickwatch
+pm2 start run-pm2.sh --name wickwatch --interpreter bash -- --split-paper
+pm2 start run-pm2.sh --name wickwatch-paper --interpreter bash -- --paper-worker
+pm2 save
+```
+
+Gunakan satu strategy worker dan satu executor untuk database yang sama. Keduanya membaca konfigurasi .env yang sama. Gunakan /health untuk status worker, umur quote, WebSocket, fallback REST, dan antrean. /positions menampilkan posisi terbuka. /risk menampilkan batas risiko. /pause mencegah fill baru, /resume membukanya kembali dengan tetap mengikuti batas rugi harian. Tombol dan command tetap khusus pemilik. Semua pesan otomatis memberi label PAPER MODE.
+
+Default executor memakai modal 100 USDT, 1% equity per posisi, risiko total 3%, batas rugi harian WITA 3% dari snapshot equity pertama hari itu, latensi minimal 1 detik, dan paling banyak 25% dari volume bid/ask yang terlihat. Latch rugi harian tetap aktif sampai tanggal WITA berganti. Entry sebagian memakai simulasi IOC, jadi sisa quantity entry dibatalkan. Exit sebagian mengurangi posisi sesuai kedalaman quote. Pemantauan exit memakai bid/ask, TP1 separuh quantity dengan pembulatan lot, TP2 sisanya dan SL awal. Biaya, slippage dan funding tetap mengikuti model paper sebelumnya. Snapshot order book teratas hanya proksi likuiditas dan tidak memprediksi antrean atau market impact. Bila data tidak mencukupi untuk mengurutkan sentuhan target/SL setelah disconnect, hasil menjadi UNVERIFIED. Feed memakai route publik Binance untuk bookTicker dan aggTrade, dengan REST untuk rekonsiliasi.
+
+Rollback paling aman dilakukan setelah menyelesaikan posisi open dan mengosongkan antrean. Untuk rollback darurat, simpan backup versi saat ini terlebih dahulu. Hentikan kedua proses, kembalikan kode lama dan pulihkan **salinan** backup pra-split. Simpan database hasil split untuk audit. Backup lama hanya memuat histori sampai waktu backup, sehingga melanjutkannya dapat kehilangan dedupe untuk alert yang lebih baru. Periksa histori pengiriman sebelum menyalakan ulang mode alert.
+
 ### Audit perbandingan strategi
 
 `python audit_backtest.py --archive --train 2026-12-01 --test 2026-12-14 --end 2026-12-22` membandingkan baseline ea166db dengan kode saat ini pada candle yang sama. Batas UTC dan akhir eksklusif. Data warm-up menentukan presisi proxy saat memakai arsip. Quote proxy berupa close ± satu tick. Angka yang dilaporkan adalah jumlah sinyal. Arsip candle tidak membuktikan bid/ask, spread, fill, atau return nyata.

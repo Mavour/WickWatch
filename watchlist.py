@@ -2,6 +2,7 @@
 
 import threading
 import time
+import signal_queue
 
 import config
 
@@ -79,10 +80,19 @@ def remove(db, symbol):
         db.execute("DELETE FROM watchlist WHERE symbol=?", (symbol,))
         db.execute("UPDATE watches SET phase='REMOVED' WHERE symbol=? "
                    "AND phase IN ('DETECTED','WAITING','READY','TP1_HIT')", (symbol,))
+        now = int(time.time())
+        if signal_queue.get(db,"mode") == "split":
+            for key, in db.execute("SELECT signal_id FROM execution_events WHERE symbol=? "
+                                   "AND kind='ENTRY_READY' AND consumed_at IS NULL",(symbol,)).fetchall():
+                signal_queue.put(db,key,symbol,"INVALIDATED",{"reason":"Dihapus dari watchlist"},now)
+            db.execute("UPDATE paper_trades SET status='CANCELLED',closed_at=?,reason='Dihapus dari watchlist' "
+                       "WHERE status IN ('WAIT_FILL','PENDING') AND id IN "
+                       "(SELECT id FROM paper_signals WHERE symbol=?)",(now,symbol))
+            return f"{symbol} dihapus. Posisi paper terbuka tetap dipantau."
         db.execute("UPDATE paper_trades SET status=CASE status WHEN 'PENDING' THEN 'CANCELLED' "
                    "ELSE 'UNVERIFIED' END,closed_at=?,reason='Dihapus dari watchlist' "
                    "WHERE status IN ('OPEN','PENDING') AND id IN "
-                   "(SELECT id FROM paper_signals WHERE symbol=?)", (int(time.time()), symbol))
+                   "(SELECT id FROM paper_signals WHERE symbol=?)", (now, symbol))
     return f"{symbol} dihapus. Riwayat alert tetap tersimpan."
 
 

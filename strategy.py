@@ -39,6 +39,9 @@ class Setup(NamedTuple):
     quote: D
     stop: D | None = None
     expires: int | None = None
+    retest: int | None = None
+    entry_min: D | None = None
+    entry_max: D | None = None
 
 
 class Decision(NamedTuple):
@@ -145,7 +148,8 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
     extreme = min(extreme, min(b.low for b in wick)) if long else max(extreme, max(b.high for b in wick))
     context = context._replace(extreme=extreme)
     stop = (extreme / tick).to_integral_value(rounding=rounding) * tick - side * tick
-    context = context._replace(stop=stop, expires=retest.end + cfg.ENTRY_SECONDS)
+    context = context._replace(stop=stop, expires=retest.end + cfg.ENTRY_SECONDS,
+                               retest=retest.end, entry_min=lo, entry_max=hi)
     subsequent = [b for b in after if b.end > retest.end] + ([live] if live else [])
     exit_quote = quote.bid if long else quote.ask
     if side * (exit_quote - stop) <= 0 or any(

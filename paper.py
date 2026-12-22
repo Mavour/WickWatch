@@ -3,8 +3,11 @@
 from decimal import Decimal as D
 from typing import Protocol
 
-from risk import adjusted, settings
-from strategy import STEP
+from risk import adjusted, limits, quantize_step, settings
+from strategy import STEP, WITA
+from datetime import datetime
+import signal_queue
+import json
 import config
 
 
@@ -37,6 +40,8 @@ def migrate(db):
                    CASE a.direction WHEN 'LONG' THEN 1 WHEN 'SHORT' THEN -1 END, a.stamp
             FROM deliveries d LEFT JOIN alert_info a ON a.id=d.id
             WHERE d.status='SENT' AND substr(d.id,1,instr(d.id,':')-1) LIKE '%USDT'
+            AND NOT EXISTS (SELECT 1 FROM execution_events e
+                            WHERE e.signal_id=d.id AND e.kind='ENTRY_READY')
             AND substr(d.id,instr(d.id,':')+1) <> ''
             AND substr(d.id,instr(d.id,':')+1) NOT GLOB '*[^0-9]*'""")
         db.execute("""INSERT OR IGNORE INTO paper_trades(id,status,reason)
@@ -46,7 +51,7 @@ def migrate(db):
 
 class ExecutionAdapter(Protocol):
     def accept(self, db, key, symbol, now, decision): ...
-    def advance(self, db, symbol, now, decision, bars, quote, live=None): ...
+    def advance(self, db, symbol, now, decision, bars, quote, live=None, rules=None): ...
 
 
 def ledger(db, key):
@@ -63,7 +68,27 @@ def balance(db):
     capital = settings()[0]
     return capital + sum((D(pnl) for pnl, in db.execute(
         "SELECT f.pnl FROM paper_fills f JOIN paper_trades t ON t.id=f.trade_id "
-        "WHERE t.status IN ('OPEN','CLOSED')")), D(0))
+        "WHERE t.status IN ('OPEN','TP1_PARTIAL','CLOSED')")), D(0))
+
+
+def equity(db):
+    return balance(db) + sum((D(q)*(side*(adjusted(D(mark),-side,D(slip))-D(entry))
+                             -adjusted(D(mark),-side,D(slip))*D(fee))
+                            for side,q,entry,mark,slip,fee in db.execute(
+        "SELECT side,remaining,entry,mark,slip,taker FROM paper_trades JOIN paper_signals USING(id) "
+        "WHERE status IN ('OPEN','TP1_PARTIAL')")), D(0))
+
+
+def daily_blocked(db, now):
+    current = equity(db)
+    day_key = "equity:" + datetime.fromtimestamp(now,WITA).date().isoformat()
+    anchor = signal_queue.get(db,day_key)
+    if anchor is None:
+        signal_queue.set_value(db,day_key,current)
+        anchor = current
+    if current <= D(anchor)*(1-limits()[1]):
+        signal_queue.set_value(db,"daily_kill",day_key)
+    return signal_queue.get(db,"daily_kill") == day_key
 
 
 class PaperExecution:
@@ -75,7 +100,7 @@ class PaperExecution:
                     str(levels.mid), str(target), setup.confirmed, setup.expires))
         db.execute("INSERT OR IGNORE INTO paper_trades(id,status) VALUES (?,'PENDING')", (key,))
 
-    def advance(self, db, symbol, now, decision, bars, quote, live=None):
+    def advance(self, db, symbol, now, decision, bars, quote, live=None, rules=None):
         events = []
         def emit(key, event, reason=""):
             events.append((key, event, reason))
@@ -83,16 +108,20 @@ class PaperExecution:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
                 "SELECT s.*,t.status,t.filled_at,t.entry,t.qty,t.remaining,t.checked,t.funded,"
-                "t.taker,t.slip,t.rate FROM paper_signals s JOIN paper_trades t USING(id) "
-                "WHERE s.symbol=? AND t.status IN ('PENDING','OPEN') ORDER BY sent_at,id",
+                "t.taker,t.slip,t.rate,t.reason FROM paper_signals s JOIN paper_trades t USING(id) "
+                "WHERE s.symbol=? AND t.status IN ('PENDING','WAIT_FILL','OPEN','TP1_PARTIAL') ORDER BY sent_at,id",
                 (symbol,)).fetchall()
             for row in rows:
-                self._advance(db, row, now, decision, bars, quote, live, emit)
+                self._advance(db, row, now, decision, bars, quote, live, rules, emit)
+            if rules:
+                daily_blocked(db,now)
+                db.executemany("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",
+                               [(f"paper:{key}:{event}",key,event,note) for key,event,note in events])
         return events
 
-    def _advance(self, db, row, now, decision, bars, quote, live, emit):
-        (key, _, side, sent, signal, stop, tp1, tp2, confirmed, expires, state,
-         filled, entry, qty, remaining, checked, funded, fee, slip, rate) = row
+    def _advance(self, db, row, now, decision, bars, quote, live, rules, emit):
+        (key, symbol, side, sent, signal, stop, tp1, tp2, confirmed, expires, state,
+         filled, entry, qty, remaining, checked, funded, fee, slip, rate, prior_reason) = row
         stop, tp1, tp2 = map(D, (stop, tp1, tp2))
 
         def finish(status, reason):
@@ -101,36 +130,85 @@ class PaperExecution:
             emit(key, status, reason)
 
         fresh = quote and 0 <= now - quote.time <= config.QUOTE_MAX_SECONDS and 0 < quote.bid <= quote.ask
-        if state == "PENDING":
+        if fresh and rules:
+            fresh = now - quote.time <= 3
+        if state in ("PENDING","WAIT_FILL"):
             if now > expires:
-                return finish("MISSED", "Batas entry lewat sebelum fill")
+                return finish("EXPIRED" if state == "WAIT_FILL" else "MISSED", "Batas entry lewat sebelum fill")
             if decision.code in {"TP1_TOUCHED", "PRE_ENTRY_SL", "LOST_BOUNDARY", "RETEST_EXPIRED",
                                   "RETEST_LATE", "MONDAY_WITA", "RANGE_UNLOCKED"} or (
                     decision.setup and decision.setup.confirmed != confirmed):
                 return finish("CANCELLED", decision.code)
             if not fresh or quote.time <= sent or not decision.message or decision.setup.confirmed != confirmed:
                 return
+            if signal_queue.get(db,"paused",False):
+                return
             if (decision.setup.stop != stop or decision.levels.mid != tp1
                     or (decision.levels.high if side == 1 else decision.levels.low) != tp2):
                 return finish("CANCELLED", "Level berubah sejak alert")
             _, risk_fraction, _, fee, slip, rate = settings()
             entry = adjusted(quote.ask if side == 1 else quote.bid, side, slip)
+            if rules:
+                total_risk, _, depth, latency = limits()
+                if db.execute("SELECT 1 FROM execution_events WHERE signal_id=? AND "
+                              "kind IN ('INVALIDATED','EXPIRED')",(key,)).fetchone():
+                    return finish("CANCELLED","Setup dibatalkan oleh strategy worker")
+                if quote.time < sent + latency:
+                    return
+                if quote.bid % rules.tick or quote.ask % rules.tick:
+                    return finish("UNVERIFIED", "Quote tidak cocok dengan tick size")
+                entry = quantize_step(entry,rules.tick,up=side==1)
+                s = decision.setup
+                original = db.execute("SELECT payload FROM execution_events WHERE signal_id=? "
+                                      "AND kind='ENTRY_READY'",(key,)).fetchone()
+                if original:
+                    event = json.loads(original[0])
+                    lower = max(s.entry_min,D(event["entry_min"]))
+                    upper = min(s.entry_max,D(event["entry_max"]))
+                else:
+                    lower,upper = s.entry_min,s.entry_max
+                spread = 2 * (quote.ask-quote.bid)/(quote.ask+quote.bid)
+                if (not lower <= entry <= upper or spread > D(config.MAX_SPREAD)
+                        or side*(tp2-entry) < config.MIN_R*side*(entry-stop)):
+                    return
+                if db.execute("SELECT 1 FROM paper_trades JOIN paper_signals USING(id) "
+                              "WHERE symbol=? AND status IN ('OPEN','TP1_PARTIAL')",(symbol,)).fetchone():
+                    return finish("REJECTED","Sudah ada posisi untuk aset ini")
             stop_fill = adjusted(stop, -side, slip)
+            if rules:
+                stop_fill = quantize_step(stop_fill,rules.tick,up=side==-1)
             per_unit = side * (entry - stop_fill) + fee * (entry + stop_fill)
             cash = balance(db)
             reserved = sum((D(p)*D(q) for p,q in db.execute(
-                "SELECT entry,remaining FROM paper_trades WHERE status='OPEN'")), D(0))
+                "SELECT entry,remaining FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL')")), D(0))
             qty = min(cash * risk_fraction / per_unit, (cash - reserved) / (entry*(1+fee)))
+            if rules:
+                current = equity(db)
+                if daily_blocked(db,now):
+                    return finish("REJECTED","Batas rugi harian paper tercapai")
+                open_risk = sum((D(r)*D(left)/D(q) for r,left,q in db.execute(
+                    "SELECT risk,remaining,qty FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL')")),D(0))
+                desired = min(qty,current*risk_fraction/per_unit,
+                              (current*total_risk-open_risk)/per_unit,
+                              (current-reserved)/(entry*(1+fee)))
+                if desired <= 0:
+                    return finish("REJECTED","Batas modal atau risiko portofolio")
+                visible = (quote.ask_qty if side == 1 else quote.bid_qty)*depth
+                qty = quantize_step(min(desired,visible),rules.step)
+                half = quantize_step(qty/2,rules.step)
+                if half < rules.minimum or half*tp1 < rules.notional or qty*entry < rules.notional:
+                    return
             if qty <= 0:
                 return finish("MISSED", "Modal virtual tersedia tidak cukup")
             cost = entry * qty * fee
-            fill(db, key, "ENTRY", quote.time, entry, qty, cost, 0, -cost)
+            fill(db, key, "ENTRY", now, entry, qty, cost, 0, -cost)
             db.execute("""UPDATE paper_trades SET status='OPEN',filled_at=?,entry=?,qty=?,remaining=?,
                        risk=?,mark=?,checked=?,funded=?,taker=?,slip=?,rate=? WHERE id=?""",
-                       (quote.time, str(entry), str(qty), str(qty), str(qty*per_unit),
+                       (now, str(entry), str(qty), str(qty), str(qty*per_unit),
                         str(quote.bid if side == 1 else quote.ask), quote.time, quote.time//28800,
                         str(fee), str(slip), str(rate), key))
-            emit(key, "FILLED", f"{entry:.10g} USDT · {qty:.8g} unit")
+            partial = " · IOC parsial, sisa dibatalkan" if rules and qty < quantize_step(desired,rules.step) else ""
+            emit(key, "FILLED", f"{entry:.10g} USDT · {qty:.8g} unit · fee {cost:.6f} USDT{partial}")
             return
 
         if not fresh or quote.time <= checked:
@@ -138,8 +216,13 @@ class PaperExecution:
         entry, qty, remaining, fee, slip, rate = map(D, (entry, qty, remaining, fee, slip, rate))
         mark = quote.bid if side == 1 else quote.ask
         stop_hit = side*(mark-stop) <= 0
-        first = remaining == qty
+        half = quantize_step(qty/2,rules.step) if rules else qty/2
+        first = remaining > qty-half
         target_hit = side*(mark-(tp1 if first else tp2)) >= 0
+        latched = prior_reason in ("SL_LIQUIDATING","TP2_LIQUIDATING")
+        if latched:
+            stop_hit = prior_reason == "SL_LIQUIDATING"
+            target_hit = not stop_hit
         if live:
             adverse, favorable = (live.low, live.high) if side == 1 else (live.high, live.low)
             adverse_touch = side*(adverse-stop) <= 0 or stop_hit
@@ -165,14 +248,33 @@ class PaperExecution:
                    (str(mark), quote.time, quote.time//28800, key))
         if not stop_hit and not target_hit:
             return
-        final = side*(mark-tp2) >= 0
+        final = side*(mark-tp2) >= 0 or prior_reason == "TP2_LIQUIDATING"
         kind = "SL" if stop_hit else "TP2" if final else "TP1"
-        size = remaining if stop_hit or final else qty/2
+        size = remaining if stop_hit or final else remaining-(qty-half)
         price = adjusted(mark, -side, slip)
+        if rules:
+            price = quantize_step(price,rules.tick,up=side==-1)
+            depth_qty = quote.bid_qty if side == 1 else quote.ask_qty
+            fingerprint = [str(mark),str(depth_qty),quote.sequence]
+            if signal_queue.get(db,"depth:"+key) == fingerprint:
+                return
+            visible = depth_qty*limits()[2]
+            size = quantize_step(min(size,visible),rules.step)
+            if size <= 0:
+                if remaining < rules.step:
+                    return finish("UNVERIFIED","Sisa posisi lama di bawah step size")
+                return
         cost = price*size*fee
-        fill(db, key, kind, quote.time, price, size, cost, 0, side*(price-entry)*size-cost)
+        fill(db, key, kind, now, price, size, cost, 0, side*(price-entry)*size-cost)
+        if rules:
+            signal_queue.set_value(db,"depth:"+key,fingerprint)
         db.execute("UPDATE paper_trades SET remaining=? WHERE id=?", (str(remaining-size), key))
         if size == remaining:
             db.execute("UPDATE paper_trades SET status='CLOSED',closed_at=?,reason=? WHERE id=?",
-                       (quote.time, kind, key))
-        emit(key, kind, f"{price:.10g} USDT · Net tercatat {ledger(db,key):+.4f} USDT")
+                       (now, kind, key))
+        elif rules:
+            status = "TP1_PARTIAL" if kind == "TP1" else state
+            reason = f"{kind}_LIQUIDATING" if kind in ("SL","TP2") else "TP1"
+            db.execute("UPDATE paper_trades SET status=?,reason=? WHERE id=?", (status,reason,key))
+        event = f"{kind}:{quote.time}" if rules and size < remaining else kind
+        emit(key, event, f"{price:.10g} USDT · {size:.8g} unit · fee {cost:.6f} USDT · Net {ledger(db,key):+.4f} USDT")

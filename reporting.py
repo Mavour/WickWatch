@@ -6,6 +6,8 @@ from decimal import Decimal as D
 from html import escape
 
 from paper import balance, ledger
+from risk import limits, settings
+import signal_queue
 from strategy import DAY, WITA
 
 
@@ -31,7 +33,7 @@ def trade_detail(db, key):
              f"SL {number(stop)} · TP1 {number(tp1)} · TP2 {number(tp2)}",
              f"Selesai {stamp(closed)}" + (f" · {escape(reason)}" if reason else "")]
     net = ledger(db, key)
-    if state in ("OPEN", "CLOSED"):
+    if state in ("OPEN", "TP1_PARTIAL", "CLOSED"):
         lines.append(f"Net tercatat {net:+.4f} USDT · {net/D(risk):+.2f}R")
     fills = db.execute("SELECT kind,stamp,price,qty,fee,funding FROM paper_fills WHERE trade_id=? "
                        "ORDER BY stamp,rowid", (key,)).fetchall()
@@ -66,8 +68,9 @@ def metrics(db, rows):
         if state == "CLOSED":
             fees += cost
     return (f"Sinyal {len(rows)-counts['LEGACY']} · Filled {sum(r[3] is not None for r in rows)}"
-            f" · Pending {counts['PENDING']}\n"
-            f"Cancelled/Missed {counts['CANCELLED']}/{counts['MISSED']} · Open {counts['OPEN']} · Closed {n}\n"
+            f" · Pending {counts['PENDING']+counts['WAIT_FILL']}\n"
+            f"Cancelled {counts['CANCELLED']} · Expired/Missed {counts['EXPIRED']+counts['MISSED']} "
+            f"· Rejected {counts['REJECTED']} · Open {counts['OPEN']+counts['TP1_PARTIAL']} · Closed {n}\n"
             f"Unverified {counts['UNVERIFIED']} · Legacy {counts['LEGACY']}\n"
             f"W/L/BE {wins}/{losses}/{n-wins-losses} · Win rate {f'{wins/n:.1%}' if n else '—'} (n={n})\n"
             f"Expectancy {f'{sum(p/r for _,r,p in closed)/n:+.2f}R' if n else '—'} · PF {factor}\n"
@@ -89,6 +92,31 @@ def stats(db, now, window):
 
 
 def reply(db, now, command, arg):
+    if command in ("pause","resume"):
+        paused = command == "pause"
+        with db:
+            signal_queue.set_value(db,"paused",paused)
+        return ("<b>PAPER MODE · Entry dijeda</b>\nPosisi terbuka tetap dipantau." if paused else
+                "<b>PAPER MODE · Entry dilanjutkan</b>\nBatas risiko harian tetap berlaku.")
+    if command == "risk":
+        total,daily,depth,latency = limits()
+        capital,risk,_,fee,slip,funding = settings()
+        return (f"<b>PAPER MODE · Risiko</b>\nModal {capital:f} USDT · Risiko {risk:.2%} per posisi\n"
+                f"Risiko total {total:.2%} · Batas rugi harian {daily:.2%}\n"
+                f"Latensi {latency:f}s · Maksimum {depth:.0%} kedalaman bid/ask\n"
+                f"Taker {fee:.3%} · Slippage {slip:.3%} · Funding 8 jam {funding:.3%}")
+    if command == "health":
+        health = signal_queue.get(db,"health",{})
+        pending = db.execute("SELECT COUNT(*) FROM execution_events WHERE consumed_at IS NULL").fetchone()[0]
+        status = "aktif" if 0 <= now-health.get("worker",0) <= 30 else "belum aktif / stale"
+        source = health.get("source","—")
+        book_stamp = health.get("last_quote",0)
+        last = f"{now-book_stamp}s" if book_stamp else "—"
+        ws = health.get("ws",{})
+        return (f"<b>PAPER MODE · Health</b>\nWorker {status} · Queue {pending}\n"
+                f"WS book {'online' if ws.get('public') else 'offline'} · trades "
+                f"{'online' if ws.get('market') else 'offline'}\n"
+                f"Sumber {source} · Umur quote {last} · Error {health.get('error','—')}")
     if command == "trade":
         return trade_detail(db, arg) if arg else "Contoh /trade METUSDT:1797811200. Lihat /trades."
     if command == "stats":
@@ -112,13 +140,18 @@ def reply(db, now, command, arg):
     positions = []
     for key,side,entry,remaining,mark,taker,slip,checked in db.execute(
         "SELECT id,side,entry,remaining,mark,taker,slip,checked FROM paper_trades "
-        "JOIN paper_signals USING(id) WHERE status='OPEN'"):
+        "JOIN paper_signals USING(id) WHERE status IN ('OPEN','TP1_PARTIAL')"):
         qty, mark, entry = D(remaining), D(mark), D(entry)
         exit_price = mark*(1-side*D(slip))
         unrealized = qty*(side*(exit_price-entry)-exit_price*D(taker))
         pnl += unrealized
         positions.append(f"<code>{escape(key)}</code> · {unrealized:+.4f} USDT · Quote {stamp(checked)}")
-    from risk import settings
-    return (f"<b>Paper trading</b>\nSaldo {cash:.4f} · Equity {cash+pnl:.4f} USDT\n"
+    if command == "positions":
+        return "<b>PAPER MODE · Posisi</b>\n" + ("\n".join(positions) or "Belum ada posisi open.")
+    day = datetime.fromtimestamp(now,WITA).date().isoformat()
+    anchor = signal_queue.get(db,"equity:"+day)
+    drawdown = max(D(0),D(anchor)-cash-pnl) if anchor is not None else D(0)
+    return (f"<b>PAPER MODE · Portfolio</b>\nSaldo {cash:.4f} · Equity {cash+pnl:.4f} USDT\n"
             f"Realized P&amp;L {cash-settings()[0]:+.4f} · Unrealized {pnl:+.4f} USDT\n"
+            f"Drawdown dari awal hari {drawdown:.4f} USDT\n"
             f"Posisi open {len(positions)}\n" + "\n".join(positions))

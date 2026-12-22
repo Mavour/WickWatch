@@ -21,6 +21,7 @@ import config
 import tracking
 import watchlist
 from paper import PaperExecution, migrate
+import signal_queue
 import reporting
 from market_data import book_quote, closed_bar, listed_ticks
 from display import MENU, REASONS, UNHEALTHY, asset_block, range_text, status_text, telegram_alert
@@ -192,6 +193,8 @@ def telegram_sender():
                 "keyboard": [["/status", "/range", "/ping"], ["/met", "/hype", "/sol"]],
                 "resize_keyboard": True,
             })
+        if "PAPER MODE" not in message:
+            message = "<b>PAPER MODE</b>\n" + message
         result = telegram_call(token, "sendMessage", chat_id=chat, text=message,
                                parse_mode="HTML", disable_web_page_preview="true", **options)
         message_id = result["message_id"]
@@ -217,6 +220,11 @@ COMMANDS = {
     "stats": "Performa simulasi (/stats 7d, 30d, all)",
     "trades": "10 trade terakhir",
     "trade": "Detail trade berdasarkan ID",
+    "positions": "Posisi paper terbuka",
+    "risk": "Konfigurasi risiko paper",
+    "pause": "Jeda entry paper baru",
+    "resume": "Lanjutkan entry paper",
+    "health": "Status feed, executor dan antrean",
 }
 
 
@@ -227,7 +235,7 @@ def register_commands(token, chat):
 
 
 def command_reply(db, now, command, argument=""):
-    if command in ("paper", "stats", "trades", "trade"):
+    if command in ("paper", "stats", "trades", "trade", "positions", "risk", "pause", "resume", "health"):
         return reporting.reply(db, now, command, argument)
     if command == "ping":
         return f"🟢 <b>WickWatch aktif</b>  ·  {datetime.fromtimestamp(now, WITA):%H:%M:%S} WITA\n/status untuk cek data pasar"
@@ -322,6 +330,7 @@ def listen_status(send):
 
 def database(path):
     db = sqlite3.connect(path, timeout=10)
+    db.execute("PRAGMA journal_mode=WAL")
     db.executescript("""
         CREATE TABLE IF NOT EXISTS deliveries(
           id TEXT PRIMARY KEY, status TEXT, message_id TEXT);
@@ -330,7 +339,7 @@ def database(path):
           previous_low TEXT, previous_high TEXT, PRIMARY KEY(symbol, week));
         CREATE TABLE IF NOT EXISTS decisions(
           symbol TEXT, evaluated_at INTEGER, code TEXT, last_price TEXT);
-    """ + tracking.SCHEMA + watchlist.SCHEMA)
+    """ + tracking.SCHEMA + watchlist.SCHEMA + signal_queue.SCHEMA)
     watchlist.seed(db)
     migrate(db)
     return db
@@ -403,7 +412,11 @@ def record(db, symbol, now, decision, last, send, *, bars=(), summary=False, exe
                 alert = (symbol, now, decision.code, decision.setup.confirmed)
             accepted = None
             if alert and execution:
-                accepted = lambda: execution.accept(db, key, symbol, max(now, int(time.time())), decision)
+                if isinstance(execution, signal_queue.SignalPublisher):
+                    accepted = lambda: execution.accept(db, key, symbol, max(now, int(time.time())),
+                                                        decision, evaluated_at=now)
+                else:
+                    accepted = lambda: execution.accept(db, key, symbol, max(now, int(time.time())), decision)
             return deliver(db, key, text, send, reserve, alert, accepted)
 
         code = tracking.progress(db, symbol, now, decision, bars, notify,
@@ -494,7 +507,11 @@ def advance_paper(db, symbol, now, decision, bars, quote, send, live=None):
         deliver(db, f"paper:{key}:{event}", text, send)
 
 
-def run_symbol(db, send, symbol, generation, cache, sizes):
+INVALID_ENTRY = {"TP1_TOUCHED","PRE_ENTRY_SL","LOST_BOUNDARY","RETEST_EXPIRED",
+                 "RETEST_LATE","MONDAY_WITA","RANGE_UNLOCKED"}
+
+
+def run_symbol(db, send, symbol, generation, cache, sizes, split=False):
     if not watchlist.active(db, symbol, generation):
         return "REMOVED"
     paper_live = None
@@ -503,7 +520,7 @@ def run_symbol(db, send, symbol, generation, cache, sizes):
         if symbol not in contracts and not cache and sizes is not ticks:
             contracts = ticks()
         now, bars, decision, quote = assess(symbol, contracts[symbol], cache)
-        if quote and db.execute("SELECT 1 FROM paper_trades JOIN paper_signals USING(id) "
+        if not split and quote and db.execute("SELECT 1 FROM paper_trades JOIN paper_signals USING(id) "
                                 "WHERE symbol=? AND status='OPEN'", (symbol,)).fetchone():
             paper_live = live_bar(symbol, now)
     except DATA_ERRORS as exc:
@@ -526,11 +543,15 @@ def run_symbol(db, send, symbol, generation, cache, sizes):
                     "SELECT 1 FROM pre_entry_veto WHERE symbol=? AND confirmed=?", (symbol, confirmed)
             ).fetchone():
                 decision = Decision("PRE_ENTRY_SL", decision.levels, setup=decision.setup)
-        if send is not print:
+        if split:
+            with db:
+                signal_queue.validation_event(db,symbol,now,decision,INVALID_ENTRY)
+        elif send is not print:
             advance_paper(db, symbol, now, decision, bars, quote, send, paper_live)
         if decision.message and int(time.time()) - now > 5:
             decision = Decision("STALE_QUOTE")
-        code = record(db, symbol, now, decision, last, send, bars=bars, execution=paper)
+        execution = signal_queue.SignalPublisher() if split else paper
+        code = record(db, symbol, now, decision, last, send, bars=bars, execution=execution)
         pending = code in UNHEALTHY
         prefix = f"{symbol}:{monday(now)}"
         already_notified = db.execute("SELECT 1 FROM deliveries WHERE id IN (?,?) AND status='SENT'",
@@ -623,7 +644,7 @@ def with_connection(path, func, *args):
         db.close()
 
 
-def monitor(db, send):
+def monitor(db, send, split=False):
     path = db.execute("PRAGMA database_list").fetchone()[2]
     cache, due, running, failures = {}, {}, {}, {}
     sizes = contract_cache()
@@ -670,7 +691,7 @@ def monitor(db, send):
                     if time.monotonic() < _resume_at:
                         continue
                     task = pool.submit(with_connection, path, run_symbol, send, symbol, generation,
-                                       cache.setdefault(generation, {}), sizes)
+                                       cache.setdefault(generation, {}), sizes, *([True] if split else []))
                     running[symbol] = generation, now, task
             except sqlite3.OperationalError as exc:
                 print("SQLite", type(exc).__name__, file=sys.stderr)
@@ -682,6 +703,7 @@ def main():
     parser.add_argument("--replay", metavar="JSON")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--telegram", action="store_true")
+    parser.add_argument("--split-paper", action="store_true")
     args = parser.parse_args()
     from risk import settings
     settings()
@@ -693,9 +715,18 @@ def main():
     db = database("telegram.sqlite" if args.telegram else "dry-run.sqlite")
     if args.once:
         return cycle(db, send, once=True)
+    if args.split_paper or send is not print:
+        with db:
+            if args.split_paper:
+                signal_queue.set_value(db,"mode","split")
+            elif signal_queue.get(db,"mode") == "split":
+                parser.error("Database sudah memakai split paper. Jalankan dengan --split-paper.")
     if args.telegram and os.environ["TELEGRAM_CHAT_ID"].strip().isdecimal():
         threading.Thread(target=listen_status, args=(send,), daemon=True).start()
-    monitor(db, send)
+    if args.split_paper:
+        monitor(db, send, split=True)
+    else:
+        monitor(db, send)
 
 
 if __name__ == "__main__":
