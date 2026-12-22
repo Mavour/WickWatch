@@ -18,6 +18,7 @@ MENU = (
     "<b>Detail aset</b>\n"
     "/met     /hype     /sol\n\n"
     "<b>Watchlist</b>\n/coins  ·  /coin BTC\n/add BTC  ·  /remove BTC\n\n"
+    "<b>Paper trading</b>\n/paper  ·  /stats  ·  /trades  ·  /trade ID\n\n"
     "<b>Kontrol bot</b>\n"
     "/ping  ·  Cek respons Telegram\n"
     "/start  ·  Menu utama     /help  ·  Bantuan\n\n"
@@ -42,6 +43,8 @@ REASONS = {
     "WIDE_SPREAD": "Spread terlalu lebar. Tunggu quote berikutnya.",
     "FAILED": "Telegram menolak alert.",
     "LOW_RR": "Jarak ke target atau rasio imbalan belum cukup.",
+    "LOW_RR_QUOTE": "R:R dari quote aktual kurang dari 2R.",
+    "PRE_ENTRY_SL": "SL tersentuh setelah retest, sebelum entry.",
     "WEEKLY_REJECTION": "Level minggu lalu masih menahan harga di jalur ke TP1.",
     "DATA_ERROR": "Data Binance gagal dimuat.",
     "DATA_GAP": "Riwayat candle 15m belum lengkap.",

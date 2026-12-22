@@ -34,7 +34,7 @@ touch .env && chmod 600 .env
 nano .env
 ```
 
-Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID mengikuti .env.example, satu KEY=value per baris tanpa kutip. Gunakan ID chat pribadi berupa angka. Launcher membaca kedua variabel ini saat mulai. Hindari memasukkan token di command line atau konfigurasi PM2.
+Isi TELEGRAM_BOT_TOKEN dan TELEGRAM_CHAT_ID mengikuti .env.example, satu KEY=value per baris tanpa kutip. Gunakan ID chat pribadi berupa angka. Launcher membaca kredensial dan opsi PAPER_ yang tercantum di .env.example saat mulai. Hindari memasukkan token di command line atau konfigurasi PM2.
 
 ```bash
 pm2 start run-pm2.sh --name wickwatch --interpreter bash
@@ -131,14 +131,28 @@ Parameter ada di `config.py`. Fungsi `evaluate` menerima waktu eksplisit, bar, q
 2. Agregasi 96 bar membentuk Senin UTC, 672 bar membentuk minggu sebelumnya, dan 16 bar membentuk 4H UTC. Senin WITA selalu diblokir. Range terkunci Selasa 08.00 WITA. Perubahan level tersimpan menyebabkan RANGE_CHANGED.
 3. Sweep dimulai saat close 15m pertama yang low/high-nya melampaui batas. Ekstrem diperbarui sampai close 4H pertama yang benar-benar di dalam range, maksimal 24 jam. Jika dua sisi valid bersamaan, AMBIGUOUS. Konfirmasi terbaru menggantikan yang lama. Pembatalan sendiri tidak memicu arah lain.
 4. Retest pertama setelah reclaim harus bersinggungan dengan zona ±0,3% dan close di dalam range dalam 8 jam. Umur dihitung dari close retest sampai detik evaluasi, maksimal 75 menit. Retest berikutnya tidak memperpanjang masa berlaku konfirmasi yang sama. Close reclaim yang sudah mencapai TP1, sentuhan TP1 pada bar tertutup berikutnya, atau close di luar batas setelah retest membatalkan setup. High/low candle berjalan hanya boleh membatalkan entry bila TP1 sudah tersentuh. Candle berjalan tidak pernah mengonfirmasi setup.
-5. LONG memakai ask, SHORT memakai bid. Ujung band 0,3% dibulatkan ke arah batas Senin sesuai PRICE_FILTER.tickSize. SL satu tick di luar wick paling jauh dari awal sweep hingga retest pertama, termasuk keduanya. Hitung ulang R setelah menetapkan SL. TP1 midpoint matematis (bisa setengah tick), TP2 batas lawan. R bruto = jarak tengah band ke TP2 dibagi jarak tengah band ke SL, minimal 2 tanpa biaya, funding atau slippage. Band harus berakhir sebelum TP1.
+5. LONG memakai ask, SHORT memakai bid. Ujung band 0,3% mengikuti tick Binance. SL satu tick melewati wick terjauh dari sweep sampai retest pertama. Sentuhan SL sesudah retest memblokir entry, sekalipun harga kembali ke range. TP1 adalah midpoint matematis dan TP2 batas lawan. R:R bruto dihitung dari quote aktual dan harus minimal 2R. Estimasi net membebankan taker dan slippage untuk skenario TP2 penuh versus SL, sebelum funding.
 6. Untuk level minggu lalu di antara quote entry dan TP1, cek 4H lengkap sejak Senin UTC. LONG ditolak bila bar menyentuh level lalu close di bawahnya, sampai close di atasnya. SHORT berlaku simetris. Tidak ada pemicu jam NY.
 7. Jika seluruh syarat struktural lolos, WAIT_ENTRY_BAND memantau quote tiap 30 detik sampai ada alert, pembatalan atau usia retest melewati 75 menit. WIDE_SPREAD menunggu spread membaik. Maksimum spread awal 0,20% dari mid-quote (MAX_SPREAD). Riwayat bar tertutup dipakai ulang dalam slot yang sama. Bot memeriksa freshness dan veto TP1 sebelum mengirim. Harga yang melintas di antara pemeriksaan dapat terlewat.
 8. Ringkasan berjalan terpisah pukul 09.25 WITA dengan harga ticker dan keputusan terakhir di SQLite. Jika proses baru hidup sesudahnya, satu ringkasan dikirim untuk hari WITA tersebut selama ID harian belum dipakai. Ringkasan tidak memicu evaluasi entry.
 
-### Tahap notifikasi
+### Notifikasi dan paper trading
 
-Setelah reclaim 4H baru, Setup Detected mengingatkan bahwa retest masih ditunggu. Maksimal satu pemberitahuan awal per simbol per minggu. Entry Invalidated hanya untuk setup yang sudah diberitahukan dan batal sebelum ada entry. Saat Entry Ready terkirim, quote ask LONG atau bid SHORT menjadi acuan simulasi. Bot tidak membaca posisi pengguna. Setiap candle 15m tertutup berikutnya dicek terhadap TP1, TP2 dan SL asli. Jika TP1 dan TP2 tercapai bersama, hanya ada satu pesan TP2. Jika TP dan SL bersamaan atau wick mungkin terjadi sebelum sinyal, hasil ditandai tidak pasti. Saat restart, bot memperbarui tahap dari bar yang tersedia tanpa mengirim rentetan peristiwa lama. Satu simulasi aktif per simbol hingga selesai atau dihapus.
+Setup Detected menunggu retest. Waiting Entry menunggu quote yang memenuhi band, spread dan R:R. Entry Ready menampilkan PRICE TO ENTER, zona toleransi, SL, target, waktu kedaluwarsa dan ID paper. Invalidated atau Expired menutup kandidat yang batal. Pesan TP dan SL adalah hasil simulasi.
+
+Alert dengan status SENT membuat kandidat paper secara atomik di SQLite. Fill hanya terjadi pada quote lebih baru yang masih valid, termasuk ketika proses sudah restart. Posisi open direkonsiliasi dari quote baru serta candle yang tersedia. Gap data, urutan TP/SL yang ambigu, atau sentuhan di candle tanpa quote pendukung menghasilkan UNVERIFIED. /remove membatalkan kandidat dan mengakhiri posisi simulasi yang masih open sebagai UNVERIFIED. Alert lama bermigrasi sebagai LEGACY. Simpan database lama saat mengganti versi.
+
+Modal awal 100 USDT, risiko 1%, tanpa leverage pada sizing. Ukuran dibatasi risiko termasuk fee dan slippage, serta modal belum terpakai. TP1 melepas 50%, TP2 sisanya dan SL tetap di level awal. Harga exit menggunakan bid untuk LONG dan ask untuk SHORT. Gap harga dapat memperbesar rugi simulasi. Semua fill model pasar memakai PAPER_TAKER. PAPER_MAKER dicadangkan untuk model limit. Funding simulasi menggunakan PAPER_FUNDING_8H, posisi tersisa, dan acuan harga fill pada slot UTC 00/08/16. Default 0. Ini estimasi tetap. Parameter fee, slippage dan funding disalin saat fill. Menyetel modal awal baru mengubah dasar saldo laporan.
+
+- `/paper` menampilkan saldo, equity, posisi aktif dan P&L.
+- `/stats all`, `/stats 7d` atau `/stats 30d` menampilkan statistik total dan per aset. Periode mengikuti waktu sinyal. Win rate memakai posisi CLOSED terverifikasi. Breakeven masuk penyebut tanpa menjadi win. Drawdown diukur pada kurva net closed, tanpa pergerakan equity intratrade. Legacy, unverified, open, cancelled dan missed tidak masuk statistik hasil closed.
+- `/trades` menampilkan 10 trade terakhir. `/trade ID` menampilkan kronologi fill, fee dan funding.
+
+Tabel baru paper_signals, paper_trades, paper_fills dibuat otomatis. Event sinyal terkirim tidak bisa diubah. Harga acuan alert dan harga fill dicatat terpisah.
+
+### Audit perbandingan strategi
+
+`python audit_backtest.py --archive --train 2026-12-01 --test 2026-12-14 --end 2026-12-22` membandingkan baseline ea166db dengan kode saat ini pada candle yang sama. Batas UTC dan akhir eksklusif. Data warm-up menentukan presisi proxy saat memakai arsip. Quote proxy berupa close ± satu tick. Angka yang dilaporkan adalah jumlah sinyal. Arsip candle tidak membuktikan bid/ask, spread, fill, atau return nyata.
 
 ### Insight khusus replay
 
@@ -176,20 +190,20 @@ Angka berikut hanya untuk pengujian. Output dipersingkat.
 [SOLUSDT] LONG | Monday CRT
 15/12/2026 12:15:00 WITA
 
-Entry: 100 - 100.30
-Ask: 100.10
+PRICE TO ENTER: 100.10 USDT (ask)
+Zona valid: 100 - 100.30 USDT
 SL: 98.99
 TP1: 105 | TP2: 110
-R:R bruto ke TP2: 8.49R
+R:R aktual TP2: 8.92R bruto
 
 [HYPEUSDT] SHORT | Monday CRT
 15/12/2026 12:15:00 WITA
 
-Entry: 109.67 - 110
-Bid: 109.90
+PRICE TO ENTER: 109.90 USDT (bid)
+Zona valid: 109.67 - 110 USDT
 SL: 111.01
 TP1: 105 | TP2: 100
-R:R bruto ke TP2: 8.37R
+R:R aktual TP2: 8.92R bruto
 
 METUSDT SKIP | WAIT_ENTRY_BAND
 ```

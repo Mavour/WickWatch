@@ -143,13 +143,14 @@ def test_quote_watch_cached_and_intrabar_veto(feed):
     command(db, "/add BTC")
     feed["ask"] = "101"
     assert run(db, send, cache) == "WAIT_ENTRY_BAND"
-    assert "WAIT_ENTRY_BAND" in send.call_args.args[0]
+    assert "WAITING ENTRY" in send.call_args.args[0]
     feed.update(ask="100.1", bid="99", now=feed["now"]+30)
     assert run(db, send, cache) == "WIDE_SPREAD"
     feed.update(bid="100.09", high="105", now=feed["now"]+30)
     assert run(db, send, cache) == "TP1_TOUCHED"
     assert feed["history"] == 1
-    assert send.call_count == 1
+    assert send.call_count == 2
+    assert "ENTRY INVALIDATED" in send.call_args.args[0]
 
 
 def test_between_closes_and_expired_restart(feed, tmp_path):
@@ -167,7 +168,7 @@ def test_between_closes_and_expired_restart(feed, tmp_path):
     feed["now"] += 5*STEP
     db = bot.database(path)
     assert run(db, send) == "RETEST_EXPIRED"
-    assert send.call_count == 2
+    assert send.call_count == 3
 
 
 @pytest.mark.parametrize("error,expected", [(TimeoutError(), "UNKNOWN"),

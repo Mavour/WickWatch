@@ -5,7 +5,8 @@ cd "$(dirname "$0")"
 if [[ -f .env ]]; then
     while IFS='=' read -r name value || [[ -n "$name" ]]; do
         case "$name" in
-            TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID) export "$name=${value%$'\r'}" ;;
+            TELEGRAM_BOT_TOKEN|TELEGRAM_CHAT_ID|PAPER_CAPITAL|PAPER_RISK|PAPER_MAKER|PAPER_TAKER|PAPER_SLIPPAGE|PAPER_FUNDING_8H)
+                export "$name=${value%$'\r'}" ;;
         esac
     done < .env
 fi

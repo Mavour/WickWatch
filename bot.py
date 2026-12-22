@@ -20,6 +20,9 @@ from urllib.request import Request, urlopen
 import config
 import tracking
 import watchlist
+from paper import PaperExecution, migrate
+import reporting
+from market_data import book_quote, closed_bar, listed_ticks
 from display import MENU, REASONS, UNHEALTHY, asset_block, range_text, status_text, telegram_alert
 from strategy import Bar, DAY, Decision, Quote, STEP, WEEK, WITA, evaluate, monday
 
@@ -28,6 +31,7 @@ HOST = "fapi.binance.com"
 _dns_cache = None
 _resume_at = 0
 _dns_lock = threading.Lock()
+paper = PaperExecution()
 
 
 class TemporaryServerError(HTTPException):
@@ -113,20 +117,7 @@ def resolved_get(address, target):
 
 
 def ticks():
-    result = {}
-    for item in market("v1/exchangeInfo")["symbols"]:
-        if (item.get("contractType") == "PERPETUAL" and item.get("quoteAsset") == "USDT"
-                and item.get("status") == "TRADING" and item.get("symbol")
-                and all(c.isalnum() or c in "_-" for c in item["symbol"])):
-            for rule in item.get("filters", []):
-                if rule.get("filterType") == "PRICE_FILTER":
-                    try:
-                        tick = D(str(rule.get("tickSize")))
-                    except InvalidOperation:
-                        continue
-                    if tick.is_finite() and tick > 0:
-                        result[item["symbol"]] = tick
-    return result
+    return listed_ticks(market("v1/exchangeInfo")["symbols"])
 
 
 def history(symbol, now, cache=None):
@@ -145,9 +136,7 @@ def history(symbol, now, cache=None):
         for row in rows:
             if row[6] >= end * 1000:
                 continue
-            if row[0] % (STEP * 1000) or row[6] + 1 != row[0] + STEP * 1000:
-                raise ValueError("Invalid kline time")
-            bars.append(Bar(row[0] // 1000 + STEP, *map(D, row[2:5])))
+            bars.append(closed_bar(row))
         start = stop
     if cache is not None:
         expected = range(monday(now) - WEEK + STEP, end + 1, STEP)
@@ -191,7 +180,13 @@ def telegram_sender():
     def send(message):
         options = {}
         if message.startswith("[") and "\nhttps://www.binance.com/en/futures/" in message:
+            chart = message.rsplit("\n", 1)[1]
             message = telegram_alert(message)
+            options["reply_markup"] = json.dumps({"inline_keyboard": [
+                [{"text": "Chart Binance", "url": chart}],
+                [{"text": "Paper trading", "callback_data": "paper"},
+                 {"text": "Statistik", "callback_data": "stats"}],
+            ]})
         if message == MENU:
             options["reply_markup"] = json.dumps({
                 "keyboard": [["/status", "/range", "/ping"], ["/met", "/hype", "/sol"]],
@@ -218,6 +213,10 @@ COMMANDS = {
     "add": "Tambah aset, misalnya /add BTC",
     "remove": "Hapus aset, misalnya /remove BTC",
     "coin": "Detail aset, misalnya /coin BTC",
+    "paper": "Saldo dan posisi simulasi",
+    "stats": "Performa simulasi (/stats 7d, 30d, all)",
+    "trades": "10 trade terakhir",
+    "trade": "Detail trade berdasarkan ID",
 }
 
 
@@ -228,6 +227,8 @@ def register_commands(token, chat):
 
 
 def command_reply(db, now, command, argument=""):
+    if command in ("paper", "stats", "trades", "trade"):
+        return reporting.reply(db, now, command, argument)
     if command == "ping":
         return f"🟢 <b>WickWatch aktif</b>  ·  {datetime.fromtimestamp(now, WITA):%H:%M:%S} WITA\n/status untuk cek data pasar"
     if command == "status":
@@ -257,13 +258,23 @@ def command_reply(db, now, command, argument=""):
 
 def poll_status(db, token, chat, send, offset):
     updates = telegram_call(token, "getUpdates", offset=offset, timeout=25,
-                            allowed_updates='["message"]')
+                            allowed_updates='["message","callback_query"]')
     for update in updates:
         offset = update["update_id"] + 1
-        msg = update.get("message", {})
+        callback = update.get("callback_query")
+        msg = callback.get("message", {}) if callback else update.get("message", {})
         source = msg.get("chat", {})
         text = msg.get("text", "").strip()
         now = int(time.time())
+        if callback:
+            actor = callback.get("from", {})
+            command = callback.get("data")
+            if (source.get("type") == "private" and str(source.get("id")) == chat
+                    and str(actor.get("id")) == chat and command in ("paper", "stats")):
+                telegram_call(token, "answerCallbackQuery", callback_query_id=callback["id"])
+                send_command_reply(db, f"status:{update['update_id']}",
+                                   command_reply(db, now, command), send)
+            continue
         if (source.get("type") == "private" and str(source.get("id")) == chat
                 and str(msg.get("from", {}).get("id")) == chat
                 and text.startswith("/")
@@ -273,8 +284,18 @@ def poll_status(db, token, chat, send, offset):
                 continue
             parts = text.split(maxsplit=1)
             command = parts[0][1:].split("@")[0].lower()
-            deliver(db, key, command_reply(db, now, command, *parts[1:]), send)
+            send_command_reply(db, key, command_reply(db, now, command, *parts[1:]), send)
     return offset
+
+
+def send_command_reply(db, key, reply, send):
+    chunks = [""]
+    for line in reply.splitlines(keepends=True):
+        if len(chunks[-1]) + len(line) > 3500:
+            chunks.append("")
+        chunks[-1] += line
+    for index, chunk in enumerate(chunks):
+        deliver(db, key if index == 0 else f"{key}:{index}", chunk, send)
 
 
 def listen_status(send):
@@ -311,10 +332,11 @@ def database(path):
           symbol TEXT, evaluated_at INTEGER, code TEXT, last_price TEXT);
     """ + tracking.SCHEMA + watchlist.SCHEMA)
     watchlist.seed(db)
+    migrate(db)
     return db
 
 
-def deliver(db, key, message, send, reserve=None, alert=None):
+def deliver(db, key, message, send, reserve=None, alert=None, accepted=None):
     # Commit before I/O. Even a timeout after Telegram accepted must not resend.
     with db:
         inserted = db.execute("INSERT OR IGNORE INTO deliveries VALUES (?, 'PENDING', NULL)",
@@ -355,13 +377,15 @@ def deliver(db, key, message, send, reserve=None, alert=None):
     with db:
         db.execute("UPDATE deliveries SET status=?, message_id=? WHERE id=?",
                    (status, message_id, key))
+        if status == "SENT" and accepted:
+            accepted()
         if alert and status in ("FAILED", "UNKNOWN"):
             db.execute("UPDATE watches SET phase=? WHERE symbol=? AND week=?",
                        (status, symbol, monday(now)))
     return status
 
 
-def record(db, symbol, now, decision, last, send, *, bars=(), summary=False):
+def record(db, symbol, now, decision, last, send, *, bars=(), summary=False, execution=None):
     week = monday(now)
     code = decision.code
     if decision.levels:
@@ -377,9 +401,13 @@ def record(db, symbol, now, decision, last, send, *, bars=(), summary=False):
             alert = None
             if key == f"{symbol}:{week}":
                 alert = (symbol, now, decision.code, decision.setup.confirmed)
-            return deliver(db, key, text, send, reserve, alert)
+            accepted = None
+            if alert and execution:
+                accepted = lambda: execution.accept(db, key, symbol, max(now, int(time.time())), decision)
+            return deliver(db, key, text, send, reserve, alert, accepted)
 
-        code = tracking.progress(db, symbol, now, decision, bars, notify)
+        code = tracking.progress(db, symbol, now, decision, bars, notify,
+                                 paper_mode=execution is not None)
     with db:
         db.execute("INSERT INTO decisions VALUES (?,?,?,?)", (symbol, now, code, last))
     return code
@@ -433,39 +461,54 @@ def live_bar(symbol, now):
 def assess(symbol, tick, cache):
     server = market("v1/time")["serverTime"] // 1000
     if abs(server - int(time.time())) > 5:
-        return server, [], Decision("CLOCK_SKEW")
+        return server, [], Decision("CLOCK_SKEW"), None
     bars = cache.get(symbol)
     if not bars or bars[-1].end != server // STEP * STEP:
         bars = history(symbol, server, cache)
     book = market("v1/ticker/bookTicker", symbol=symbol)
-    quote = Quote(D(book["bidPrice"]), D(book["askPrice"]), book["time"] // 1000)
+    quote = book_quote(book)
     now = market("v1/time")["serverTime"] // 1000
     if abs(now - int(time.time())) > 5:
-        return server, [], Decision("CLOCK_SKEW")
+        return server, [], Decision("CLOCK_SKEW"), None
     decision = evaluate(symbol, now, bars, quote, tick)
-    if decision.message or decision.code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD"):
+    if decision.message or decision.code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE"):
         veto = live_bar(symbol, now)
         current = market("v1/time")["serverTime"] // 1000
         if abs(current - int(time.time())) > 5:
-            return now, bars, Decision("CLOCK_SKEW")
+            return now, bars, Decision("CLOCK_SKEW"), None
         if current // STEP != now // STEP:
-            return current, bars, Decision("DATA_GAP")
+            return current, bars, Decision("DATA_GAP"), None
         decision = evaluate(symbol, max(now, current), bars, quote, tick, live=veto)
         now = max(now, current)
-    return now, bars, decision
+    return now, bars, decision, quote
+
+
+def advance_paper(db, symbol, now, decision, bars, quote, send, live=None):
+    from html import escape
+    for key, event, note in paper.advance(db, symbol, now, decision, bars, quote, live):
+        title = {"TP1": "🎯 TP1", "TP2": "🎯 TP2", "SL": "🛑 SL", "FILLED": "🧾 PAPER FILLED",
+                 "MISSED": "🚫 EXPIRED", "CANCELLED": "🚫 INVALIDATED",
+                 "UNVERIFIED": "⚠️ UNVERIFIED"}[event]
+        detail = reporting.trade_detail(db, key)
+        text = f"<b>{title} · {escape(symbol)}</b>\n{escape(note)}\n\n{detail}"
+        deliver(db, f"paper:{key}:{event}", text, send)
 
 
 def run_symbol(db, send, symbol, generation, cache, sizes):
     if not watchlist.active(db, symbol, generation):
         return "REMOVED"
+    paper_live = None
     try:
         contracts = sizes()
         if symbol not in contracts and not cache and sizes is not ticks:
             contracts = ticks()
-        now, bars, decision = assess(symbol, contracts[symbol], cache)
+        now, bars, decision, quote = assess(symbol, contracts[symbol], cache)
+        if quote and db.execute("SELECT 1 FROM paper_trades JOIN paper_signals USING(id) "
+                                "WHERE symbol=? AND status='OPEN'", (symbol,)).fetchone():
+            paper_live = live_bar(symbol, now)
     except DATA_ERRORS as exc:
         print(symbol, "DATA_ERROR", type(exc).__name__, file=sys.stderr)
-        now, bars, decision = int(time.time()), [], Decision("DATA_ERROR")
+        now, bars, decision, quote = int(time.time()), [], Decision("DATA_ERROR"), None
     with watchlist.lock(symbol):
         row = db.execute("SELECT bootstrap FROM watchlist WHERE symbol=? AND generation=?",
                          (symbol, generation)).fetchone()
@@ -474,12 +517,27 @@ def run_symbol(db, send, symbol, generation, cache, sizes):
         last = str(bars[-1].close) if bars else None
         if decision.message and (int(time.time()) - now > 5 or int(time.time()) // STEP > now // STEP):
             decision = Decision("STALE_QUOTE")
-        code = record(db, symbol, now, decision, last, send, bars=bars)
+        if decision.setup:
+            confirmed = decision.setup.confirmed
+            if decision.code == "PRE_ENTRY_SL":
+                with db:
+                    db.execute("INSERT OR IGNORE INTO pre_entry_veto VALUES (?,?)", (symbol, confirmed))
+            if decision.message and db.execute(
+                    "SELECT 1 FROM pre_entry_veto WHERE symbol=? AND confirmed=?", (symbol, confirmed)
+            ).fetchone():
+                decision = Decision("PRE_ENTRY_SL", decision.levels, setup=decision.setup)
+        if send is not print:
+            advance_paper(db, symbol, now, decision, bars, quote, send, paper_live)
+        if decision.message and int(time.time()) - now > 5:
+            decision = Decision("STALE_QUOTE")
+        code = record(db, symbol, now, decision, last, send, bars=bars, execution=paper)
         pending = code in UNHEALTHY
-        already_notified = db.execute("SELECT 1 FROM deliveries WHERE id=? AND status='SENT'",
-                                      (f"{symbol}:{monday(now)}:setup",)).fetchone()
+        prefix = f"{symbol}:{monday(now)}"
+        already_notified = db.execute("SELECT 1 FROM deliveries WHERE id IN (?,?) AND status='SENT'",
+                                      (prefix + ":setup", prefix + ":waiting")).fetchone()
         if (row[0] and code not in ("LONG", "SHORT", "UNKNOWN", "FAILED")
-                and not (code == "WAIT_RETEST" and already_notified)):
+                and not (code in ("WAIT_RETEST", "WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE")
+                         and already_notified)):
             label = "DATA PENDING" if pending else "Aktif"
             deliver(db, f"bootstrap:{generation}:{label}",
                     f"<b>{symbol} · {label}</b>\n{code} · {REASONS.get(code, code)}", send)
@@ -552,7 +610,7 @@ def next_check(now, code, failures):
     next_close = (now // STEP + 1) * STEP + 6
     if code in UNHEALTHY:
         return min(next_close, now + min(300, 30 * 2**min(failures, 4)))
-    if code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "FAILED"):
+    if code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE", "FAILED", "PAPER_TRACKING"):
         return min(next_close, now + config.QUOTE_INTERVAL)
     return next_close
 
@@ -595,6 +653,11 @@ def monitor(db, send):
                     else:
                         code = task.result()
                     if active.get(symbol) == generation:
+                        if code not in UNHEALTHY and db.execute(
+                            "SELECT 1 FROM paper_trades t JOIN paper_signals s USING(id) "
+                            "WHERE s.symbol=? AND t.status IN ('OPEN','PENDING')", (symbol,)
+                        ).fetchone():
+                            code = "PAPER_TRACKING"
                         due[generation] = next_check(started, code, failures.get(generation, 0))
                         failures[generation] = failures.get(generation, 0) + 1 if code in UNHEALTHY else 0
                 for old in set(cache) - set(active.values()):
@@ -620,6 +683,8 @@ def main():
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--telegram", action="store_true")
     args = parser.parse_args()
+    from risk import settings
+    settings()
     if args.replay:
         if args.telegram or args.once:
             parser.error("Replay hanya offline")

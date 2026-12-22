@@ -3,6 +3,7 @@ from decimal import Decimal as D, ROUND_FLOOR, ROUND_CEILING
 from typing import NamedTuple
 
 import config as cfg
+from risk import net_rr
 
 WITA = timezone(timedelta(hours=8))
 STEP, DAY = 900, 86400
@@ -37,6 +38,7 @@ class Setup(NamedTuple):
     edge: D
     quote: D
     stop: D | None = None
+    expires: int | None = None
 
 
 class Decision(NamedTuple):
@@ -143,9 +145,17 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
     extreme = min(extreme, min(b.low for b in wick)) if long else max(extreme, max(b.high for b in wick))
     context = context._replace(extreme=extreme)
     stop = (extreme / tick).to_integral_value(rounding=rounding) * tick - side * tick
-    entry = (lo + hi) / 2
+    context = context._replace(stop=stop, expires=retest.end + cfg.ENTRY_SECONDS)
+    subsequent = [b for b in after if b.end > retest.end] + ([live] if live else [])
+    exit_quote = quote.bid if long else quote.ask
+    if side * (exit_quote - stop) <= 0 or any(
+            b.low <= stop if long else b.high >= stop for b in subsequent):
+        return skip("PRE_ENTRY_SL")
+    entry = min(hi, max(lo, price))
     risk, reward = side * (entry - stop), side * (target - entry)
-    if risk <= 0 or reward < cfg.MIN_R * risk or side * (levels.mid - inner) <= 0:
+    best = lo if long else hi
+    if (side * (target - best) < cfg.MIN_R * side * (best - stop)
+            or side * (levels.mid - inner) <= 0):
         return skip("LOW_RR")
     reference = min(hi, max(lo, price))
     for level in (previous.low, previous.high):
@@ -154,6 +164,8 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
                 return skip("WEEKLY_REJECTION")
     if not lo <= price <= hi:
         return skip("WAIT_ENTRY_BAND")
+    if risk <= 0 or reward < cfg.MIN_R * risk:
+        return skip("LOW_RR_QUOTE")
     if 2 * (quote.ask - quote.bid) > D(cfg.MAX_SPREAD) * (quote.ask + quote.bid):
         return skip("WIDE_SPREAD")
     direction = "LONG" if long else "SHORT"
@@ -161,17 +173,21 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None):
     message = (
         f"[{symbol}] {direction} | Monday CRT\n"
         f"{local:%d/%m/%Y %H:%M:%S} WITA\n\n"
-        f"Entry: {lo:f} - {hi:f}\n"
-        f"{'Ask' if long else 'Bid'}: {price:f}\n"
-        f"SL: {stop:f}\n"
-        f"TP1: {levels.mid:f} | TP2: {target:f}\n"
-        f"R:R bruto ke TP2: {reward / risk:.2f}R\n\n"
+        f"PRICE TO ENTER: {price:f} USDT ({'ask' if long else 'bid'})\n"
+        f"Zona valid: {lo:f} - {hi:f} USDT\n"
+        f"SL: {stop:f} USDT\n"
+        f"TP1: {levels.mid:f} USDT ({side*(levels.mid/price-1):+.2%})\n"
+        f"TP2: {target:f} USDT ({side*(target/price-1):+.2%})\n"
+        f"R:R aktual TP2: {reward / risk:.2f}R bruto · {net_rr(price, stop, target, side):.2f}R net estimasi\n"
+        f"Valid sampai: {expiry:%d/%m %H:%M} WITA\n\n"
         f"Sweep {extreme:f} | Reclaim 4H di {edge:f}\n"
         f"Retest 15m: {datetime.fromtimestamp(retest.end, WITA):%d/%m %H:%M} WITA\n\n"
         f"Batal sebelum entry jika:\n"
-        f"- Quote keluar zona atau TP1 tersentuh\n"
+        f"- Quote keluar zona, TP1 atau SL tersentuh\n"
         f"- Close 15m {'di bawah' if long else 'di atas'} {edge:f}\n"
         f"- Lewat {expiry:%d/%m %H:%M} WITA\n\n"
+        f"Quote acuan, fill tidak dijamin. Jangan kejar harga di luar zona.\n"
+        f"Paper {symbol}:{week} · Menunggu quote berikutnya\n"
         f"https://www.binance.com/en/futures/{symbol}"
     )
-    return Decision(direction, levels, message, context._replace(stop=stop))
+    return Decision(direction, levels, message, context)

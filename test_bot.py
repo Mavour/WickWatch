@@ -39,7 +39,7 @@ def check(bars, bid="99.98", ask="100.10", now=None, age=0):
 
 def test_long_short_and_quote_side():
     long = check(setup())
-    assert long.code == "LONG" and "SL: 98.99" in long.message and "8.49R" in long.message
+    assert long.code == "LONG" and "SL: 98.99" in long.message and "8.92R" in long.message
     short = check(setup(True), "109.90", "110.01")
     assert short.code == "SHORT" and "SL: 111.01" in short.message
     assert check(setup(), "100.10", "100.31").code == "WAIT_ENTRY_BAND"
@@ -318,7 +318,7 @@ def test_telegram_menu_and_commands(monkeypatch):
                ("SOLUSDT", MON, "100", "110", "105", "90", "120"))
     assert "belum terkunci" in bot.command_reply(db, MON, "range")
     commands = ["start", "help", "status", "range", "ping", "met", "hype", "sol",
-                "coins", "add", "remove", "coin"]
+                "coins", "add", "remove", "coin", "paper", "stats", "trades", "trade"]
     api = Mock()
     monkeypatch.setattr(bot, "telegram_call", api)
     bot.register_commands("fake", "42")

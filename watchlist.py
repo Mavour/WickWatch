@@ -77,7 +77,11 @@ def remove(db, symbol):
     with lock(symbol), db:
         db.execute("DELETE FROM watchlist WHERE symbol=?", (symbol,))
         db.execute("UPDATE watches SET phase='REMOVED' WHERE symbol=? "
-                   "AND phase IN ('DETECTED','READY','TP1_HIT')", (symbol,))
+                   "AND phase IN ('DETECTED','WAITING','READY','TP1_HIT')", (symbol,))
+        db.execute("UPDATE paper_trades SET status=CASE status WHEN 'PENDING' THEN 'CANCELLED' "
+                   "ELSE 'UNVERIFIED' END,closed_at=unixepoch(),reason='Dihapus dari watchlist' "
+                   "WHERE status IN ('OPEN','PENDING') AND id IN "
+                   "(SELECT id FROM paper_signals WHERE symbol=?)", (symbol,))
     return f"{symbol} dihapus. Riwayat alert tetap tersimpan."
 
 

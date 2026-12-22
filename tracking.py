@@ -112,11 +112,11 @@ def follow(db, symbol, now, bars, notify):
     return True
 
 
-def progress(db, symbol, now, decision, bars, notify):
+def progress(db, symbol, now, decision, bars, notify, *, paper_mode=False):
     week = monday(now)
     key = f"{symbol}:{week}"
     prior = db.execute("SELECT status FROM deliveries WHERE id=?", (key,)).fetchone()
-    if follow(db, symbol, now, bars, notify) or (prior and prior[0] != "FAILED"):
+    if (not paper_mode and follow(db, symbol, now, bars, notify)) or (prior and prior[0] != "FAILED"):
         if decision.message or decision.code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD"):
             return "DUPLICATE"
         return decision.code
@@ -127,6 +127,8 @@ def progress(db, symbol, now, decision, bars, notify):
         target = levels.high if setup.side == 1 else levels.low
 
         def ready():
+            if paper_mode:
+                return
             db.execute("INSERT OR REPLACE INTO watches VALUES (?,?,?,?,?,?,?,?,?,?,?)",
                        (symbol, week, "READY", direction, setup.confirmed, now, str(setup.quote),
                         str(setup.stop), str(levels.mid), str(target), now // STEP * STEP))
@@ -136,6 +138,17 @@ def progress(db, symbol, now, decision, bars, notify):
 
     previous = db.execute("SELECT phase,direction,confirmed FROM watches WHERE symbol=? AND week=?",
                           (symbol, week)).fetchone()
+    if paper_mode and decision.code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE") and (
+            previous is None or previous[0] == "DETECTED" and previous[2] == setup.confirmed):
+        direction = "LONG" if setup.side == 1 else "SHORT"
+        def waiting():
+            db.execute("INSERT INTO watches(symbol,week,phase,direction,confirmed) "
+                       "VALUES (?,?,'WAITING',?,?) ON CONFLICT(symbol,week) DO UPDATE SET phase='WAITING'",
+                       (symbol, week, direction, setup.confirmed))
+        notify(key + ":waiting", notice(symbol, direction, "⏳ WAITING ENTRY", now,
+                                        REASONS[decision.code] + "\nTunggu Entry Ready. "
+                                        f"Valid sampai {stamp(setup.expires)} WITA."), waiting)
+        return decision.code
     if (previous is None and decision.code == "WAIT_RETEST" and setup
             and now - setup.confirmed < STEP):
         direction = "LONG" if setup.side == 1 else "SHORT"
@@ -151,11 +164,11 @@ def progress(db, symbol, now, decision, bars, notify):
 
         notify(key + ":setup", notice(symbol, direction, "👀 SETUP DETECTED",
                                       setup.confirmed, body), detected)
-    elif previous and previous[0] == "DETECTED":
+    elif previous and previous[0] in ("DETECTED", "WAITING"):
         _, direction, confirmed = previous
         replaced = setup is None or setup.confirmed != confirmed
         expired = decision.code in {"TP1_TOUCHED", "LOST_BOUNDARY", "RETEST_EXPIRED",
-                                    "RETEST_LATE", "LOW_RR"}
+                                    "RETEST_LATE", "LOW_RR", "PRE_ENTRY_SL"}
         if replaced or expired:
             reason = "Konfirmasi lama sudah digantikan." if replaced else REASONS[decision.code]
             body = (f"Setup {stamp(confirmed)} WITA\n{reason}\n\n"
@@ -165,8 +178,8 @@ def progress(db, symbol, now, decision, bars, notify):
                 db.execute("UPDATE watches SET phase='INVALIDATED' WHERE symbol=? AND week=?",
                            (symbol, week))
 
-            sent = db.execute("SELECT 1 FROM deliveries WHERE id=? AND status IN ('SENT','DRY_RUN')",
-                              (key + ":setup",)).fetchone()
+            sent = db.execute("SELECT 1 FROM deliveries WHERE id IN (?,?) AND status IN ('SENT','DRY_RUN')",
+                              (key + ":setup", key + ":waiting")).fetchone()
             if sent and now - confirmed <= config.RETEST_SECONDS + config.ENTRY_SECONDS + STEP:
                 notify(key + ":cancel", notice(symbol, direction, "🚫 ENTRY INVALIDATED", now, body), cancel)
             else:
