@@ -1,6 +1,7 @@
 """Durable membership. A new row ID invalidates all work from a previous membership."""
 
 import threading
+import time
 
 import config
 
@@ -79,9 +80,9 @@ def remove(db, symbol):
         db.execute("UPDATE watches SET phase='REMOVED' WHERE symbol=? "
                    "AND phase IN ('DETECTED','WAITING','READY','TP1_HIT')", (symbol,))
         db.execute("UPDATE paper_trades SET status=CASE status WHEN 'PENDING' THEN 'CANCELLED' "
-                   "ELSE 'UNVERIFIED' END,closed_at=unixepoch(),reason='Dihapus dari watchlist' "
+                   "ELSE 'UNVERIFIED' END,closed_at=?,reason='Dihapus dari watchlist' "
                    "WHERE status IN ('OPEN','PENDING') AND id IN "
-                   "(SELECT id FROM paper_signals WHERE symbol=?)", (symbol,))
+                   "(SELECT id FROM paper_signals WHERE symbol=?)", (int(time.time()), symbol))
     return f"{symbol} dihapus. Riwayat alert tetap tersimpan."
 
 

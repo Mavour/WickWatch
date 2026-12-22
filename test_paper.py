@@ -4,6 +4,7 @@ from unittest.mock import Mock
 import pytest
 
 import bot
+import watchlist
 from paper import PaperExecution, ledger
 from strategy import Bar, Quote, STEP
 from test_bot import setup, check, add
@@ -137,3 +138,14 @@ def test_inline_buttons_owner_only(monkeypatch):
     send.assert_called_once()
     assert "Equity" in send.call_args.args[0]
     assert api.call_args.args == ("fake", "answerCallbackQuery")
+
+
+def test_remove_on_sqlite_without_unixepoch(monkeypatch):
+    db = bot.database(":memory:")
+    _, now, _, _ = candidate(db)
+    db.create_function("unixepoch", 0, None)
+    monkeypatch.setattr(watchlist.time, "time", lambda: now + 45)
+    watchlist.remove(db, "SOLUSDT")
+    assert "SOLUSDT" not in watchlist.members(db)
+    assert db.execute("SELECT status,closed_at FROM paper_trades").fetchone() == (
+        "CANCELLED", now + 45)
