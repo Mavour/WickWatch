@@ -41,6 +41,9 @@ class RecoverExchange:
         self.fills = kw.get("fills", [])
 
         self.income = kw.get("income", [])
+        self.open = kw.get("open", [])
+        self.algos = kw.get("algos", [])
+        self.query_missing = kw.get("query_missing", True)
 
 
 
@@ -60,9 +63,13 @@ class RecoverExchange:
 
             return [dict(symbol="METUSDT", positionAmt=str(self.qty), markPrice="100.1")] if self.qty else []
 
-        if method in ("open", "algos"):
+        if method == "open":
 
-            return []
+            return list(self.open)
+
+        if method == "algos":
+
+            return list(self.algos)
 
         if method == "symbol":
 
