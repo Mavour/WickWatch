@@ -92,7 +92,7 @@ def verify_switch(path):
                     "SELECT 1 FROM execution_events WHERE consumed_at IS NULL LIMIT 1").fetchone():
                 raise ValueError(f"Outstanding events in {name}")
             if "venue_orders" in exists and db.execute("SELECT 1 FROM venue_orders "
-                    "WHERE status IN ('INTENT','NEW','PARTIALLY_FILLED','TRIGGERING') LIMIT 1").fetchone():
+                    "WHERE status IN ('INTENT','NEW','PARTIALLY_FILLED','TRIGGERING','MISSING_UNCONFIRMED') LIMIT 1").fetchone():
                 raise ValueError(f"Outstanding venue orders in {name}")
 
 

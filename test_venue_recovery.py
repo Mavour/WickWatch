@@ -486,8 +486,11 @@ def test_recover_missing_entry_ambiguous_open_order_blocks_no_retry():
                    (entry_cid, key, "METUSDT", "ENTRY", "{}", book.time-5))
     adapter.recover(db, "METUSDT", book.time+10, RULES)
     assert signal_queue.get(db, "venue_block") == "ENTRY_STATUS_UNKNOWN"
-    row = db.execute("SELECT status FROM paper_trades WHERE id=?", (key,)).fetchone()
-    assert row[0] == "WAIT_FILL"
+    signal_queue.consume(db, book.time+11)
+    row = db.execute("SELECT status,reason FROM paper_trades WHERE id=?", (key,)).fetchone()
+    assert row == ("WAIT_FILL", None)
+    order_row = db.execute("SELECT status FROM venue_orders WHERE client_id=?", (entry_cid,)).fetchone()
+    assert order_row == ("MISSING_UNCONFIRMED",)
     assert not any(m == "order" for m,_ in api.requests)
     assert not any(m == "protect" for m,_ in api.requests)
 

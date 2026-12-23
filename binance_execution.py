@@ -120,7 +120,7 @@ class BinanceExecution:
             raise
         return self.log_order(db,cid,data,algo)
 
-    def lookup(self, db, cid, symbol, algo=False, *, allow_missing=False):
+    def lookup(self, db, cid, symbol, algo=False, *, allow_missing=False, missing_status="MISSING"):
         try:
             data = (self.api.call("query_algo",clientAlgoId=cid) if algo else
                     self.api.call("query",symbol=symbol,origClientOrderId=cid))
@@ -128,8 +128,8 @@ class BinanceExecution:
             # -2013 means the order/algo id is definitively absent for the queried account.
             if allow_missing and exc.code == -2013:
                 with db:
-                    db.execute("UPDATE venue_orders SET status='MISSING',response=? WHERE client_id=?",
-                               (json.dumps({"code":-2013}),cid))
+                    db.execute("UPDATE venue_orders SET status=?,response=? WHERE client_id=?",
+                               (missing_status,json.dumps({"code":-2013}),cid))
                 return None
             raise
         return self.log_order(db,cid,data,algo)
@@ -457,7 +457,7 @@ class BinanceExecution:
                         with db:
                             signal_queue.terminate_pending(db,key,"REJECTED",now,"ENTRY_REJECTED")
                         continue
-                    result = self.lookup(db,client_id(self.mode.name,key,"ENTRY"),symbol,allow_missing=True)
+                    result = self.lookup(db,client_id(self.mode.name,key,"ENTRY"),symbol,allow_missing=True,missing_status="MISSING_UNCONFIRMED")
                     if result is None:
                         # Entry intent exists but exchange has no record. Only safe to close locally
                         # after verifying account has no position and no open orders for this signal.
@@ -473,6 +473,8 @@ class BinanceExecution:
                             continue
                         if now > int(signal.get("valid_until", now)):
                             with db:
+                                db.execute("UPDATE venue_orders SET status='MISSING',response=? WHERE client_id=?",
+                                           (json.dumps({"code":-2013,"verified":"flat_no_open_orders"}),client_id(self.mode.name,key,"ENTRY")))
                                 signal_queue.terminate_pending(db,key,"EXPIRED",now,"ENTRY_NOT_FOUND_AFTER_EXPIRY")
                                 self.notice(db,key,"EXPIRED","Entry IOC tidak tercatat di exchange setelah expiry; posisi flat terverifikasi.")
                         continue
