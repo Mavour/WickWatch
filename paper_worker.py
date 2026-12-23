@@ -7,6 +7,10 @@ import time
 
 import bot
 import config
+import execution_mode
+from binance_futures import BinanceError, FuturesREST
+from binance_execution import BinanceExecution, SCHEMA as VENUE_SCHEMA
+from venue_stream import AccountStream
 from paper import PaperExecution, entry_budget
 from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
@@ -14,7 +18,7 @@ import signal_queue
 from strategy import STEP, Decision, evaluate, monday
 
 
-def snapshot(symbol, rules, feed, now, cache, current=None):
+def snapshot(symbol, rules, feed, now, cache, current=None, api=None):
     closed = cache.get(symbol)
     if not closed or closed[-1].end != now//STEP*STEP:
         closed = bot.history(symbol,now,cache)
@@ -22,13 +26,16 @@ def snapshot(symbol, rules, feed, now, cache, current=None):
     book = feed.quote(symbol,now)
     source = "WS"
     if book is None:
-        book = parse_book(bot.market("v1/ticker/bookTicker",symbol=symbol))
+        book = parse_book(api.call("book",symbol=symbol) if api else
+                          bot.market("v1/ticker/bookTicker",symbol=symbol))
         source = "REST"
     return closed, live, book, source
 
 
 def process(db, symbol, rules, now, bars, live, book, execution):
-    decision = evaluate(symbol,now,bars,book,rules.tick,live=live,rules=rules)
+    mode = getattr(execution,"mode",None)
+    decision = evaluate(symbol,now,bars,book,rules.tick,live=live,rules=rules,
+                        venue_fee=mode.fee if mode else None)
     key = f"{symbol}:{monday(now)}"
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -40,13 +47,13 @@ def process(db, symbol, rules, now, bars, live, book, execution):
                                          (symbol,decision.setup.confirmed)).fetchone():
             decision = Decision("PRE_ENTRY_SL",decision.levels,setup=decision.setup)
         if candidate:
-            promote(db,key,symbol,now,book,rules,decision,candidate)
+            promote(db,key,symbol,now,book,rules,decision,candidate,mode)
         signal_queue.validation_event(db,symbol,now,decision,bot.INVALID_ENTRY)
     signal_queue.consume(db,now)
     return execution.advance(db,symbol,now,decision,bars,book,live,rules)
 
 
-def promote(db,key,symbol,now,book,rules,decision,candidate):
+def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None):
     reclaim,retest,expires = candidate
     setup = decision.setup
     if now > expires or (setup and setup.confirmed != reclaim) or decision.code in bot.INVALID_ENTRY:
@@ -55,6 +62,13 @@ def promote(db,key,symbol,now,book,rules,decision,candidate):
         return
     if not decision.message or setup.retest != retest:
         signal_queue.reject(db,key,now,decision.code,book)
+        return
+    if mode:
+        if retest <= mode.activated:
+            signal_queue.reject(db,key,now,"RETEST_BEFORE_ACTIVATION",book)
+        else:
+            signal_queue.publish(db,key,symbol,now,decision,venue_fee=mode.fee)
+        db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
     budget,cash = entry_budget(db)
     target = decision.levels.high if setup.side == 1 else decision.levels.low
@@ -66,7 +80,7 @@ def promote(db,key,symbol,now,book,rules,decision,candidate):
     db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
 
 
-def flush_notices(db, send):
+def flush_notices(db, send, mode="paper"):
     for key, trade, event, note in db.execute(
             "SELECT id,trade_id,event,note FROM execution_notices WHERE done=0 ORDER BY rowid LIMIT 10").fetchall():
         if event == "ENTRY_READY":
@@ -75,15 +89,15 @@ def flush_notices(db, send):
             name = event.split(":")[0]
             icon = {"TP1":"🎯","TP2":"🎯","SL":"🛑","FILLED":"🧾"}.get(name,"⚠️")
             detail = bot.reporting.trade_detail(db,trade)
-            bot.deliver(db,key,f"<b>{icon} PAPER MODE · {name}</b>\n{escape(note)}\n\n{detail}",send)
+            bot.deliver(db,key,f"<b>{icon} {mode.upper()} MODE · {name}</b>\n{escape(note)}\n\n{detail}",send)
         with db:
             db.execute("UPDATE execution_notices SET done=1 WHERE id=?",(key,))
 
 
-def run(db, feed):
-    execution = PaperExecution()
+def run(db, feed, execution=None, api=None):
+    execution = execution or PaperExecution()
     rules, cache, refresh, sync_at, offset = {}, {}, 0, 0, 0
-    due, seen, current = {}, {}, {}
+    due, seen, current, reconciliation = {}, {}, {}, {}
     while True:
         wall = time.time()
         now = int(wall+offset)
@@ -99,12 +113,19 @@ def run(db, feed):
         health.update(worker=int(wall), ws=feed.connected.copy(),
                       last_trade=max(feed.trades.copy().values(),default=0)//1000)
         health.pop("error",None)
+        if api:
+            health.update(mode=execution.mode.name,account_ws=execution.stream.connected)
         try:
             if symbols and wall >= refresh:
-                rules = contracts(bot.market("v1/exchangeInfo")["symbols"])
+                rules = contracts((api.call("info") if api else bot.market("v1/exchangeInfo"))["symbols"])
                 refresh = wall+300
+            if api:
+                for symbol in symbols:
+                    if symbol in rules and wall >= reconciliation.get(symbol,0):
+                        reconciliation[symbol] = wall+5
+                        execution.recover(db,symbol,int(time.time()),rules[symbol])
             if symbols and wall >= sync_at:
-                server = bot.market("v1/time")["serverTime"]/1000
+                server = (api.call("time") if api else bot.market("v1/time"))["serverTime"]/1000
                 offset = server-time.time()
                 if abs(offset) > 5:
                     raise ValueError("clock drift")
@@ -122,7 +143,7 @@ def run(db, feed):
                     reusable = (saved and saved[1].end == (estimate//STEP+1)*STEP
                                 and wall-saved[0] < 1 and incoming and feed.connected["market"])
                     bars,live,book,source = snapshot(symbol,rules[symbol],feed,estimate,cache,
-                                                     saved[1] if reusable else None)
+                                                     saved[1] if reusable else None,api)
                     if not reusable:
                         current[symbol] = (wall,live)
                     now = int(time.time()+offset)
@@ -135,10 +156,10 @@ def run(db, feed):
                     process(db,symbol,rules[symbol],now,bars,live,book,execution)
                     seen[symbol] = book if source == "WS" else None
                     health.update(source=source,last_quote=book.time)
-                except bot.DATA_ERRORS as exc:
+                except (*bot.DATA_ERRORS, BinanceError) as exc:
                     due[symbol] = wall+10
                     health["error"] = type(exc).__name__
-        except bot.DATA_ERRORS as exc:
+        except (*bot.DATA_ERRORS, BinanceError) as exc:
             health["error"] = type(exc).__name__
         with db:
             signal_queue.set_value(db,"health",health)
@@ -146,13 +167,13 @@ def run(db, feed):
         feed.changed.clear()
 
 
-def notify_loop(path, send, stop):
+def notify_loop(path, send, stop, mode="paper"):
     import sqlite3
     from contextlib import closing
     with closing(sqlite3.connect(path,timeout=10)) as db:
         while not stop.is_set():
             try:
-                flush_notices(db,send)
+                flush_notices(db,send,mode)
             except sqlite3.OperationalError as exc:
                 print("Paper notice database:",type(exc).__name__)
             stop.wait(0.5)
@@ -160,10 +181,30 @@ def notify_loop(path, send, stop):
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--db",default="telegram.sqlite")
+    parser.add_argument("--db")
     parser.add_argument("--probe",action="store_true",help="Read public market data and exit. No database or Telegram.")
+    parser.add_argument("--check-account",action="store_true",help="Read-only checks, no order placement.")
     args = parser.parse_args()
-    feed = PublicFeed()
+    mode = execution_mode.load()
+    path = args.db or mode.database
+    if mode.name != "paper" and args.db and args.db != mode.database:
+        parser.error("Exchange mode requires its dedicated journal")
+    api = FuturesREST(mode) if mode.name != "paper" else None
+    if args.check_account:
+        if not api:
+            parser.error("--check-account requires demo or live mode")
+        from contextlib import closing
+        import sqlite3
+        try:
+            with closing(sqlite3.connect(":memory:")) as checks:
+                checks.executescript(VENUE_SCHEMA)
+                BinanceExecution(mode,api).account(checks)
+            print(f"{mode.name.upper()} MODE · account checks passed, venue flat")
+        except (BinanceError,KeyError,ValueError) as exc:
+            code = exc.code if isinstance(exc,BinanceError) else "INVALID_RESPONSE"
+            raise SystemExit(f"{mode.name.upper()} MODE · account check blocked ({code})") from None
+        return
+    feed = PublicFeed(mode.stream) if api else PublicFeed()
     if args.probe:
         feed.subscribe(["METUSDT"])
     workers = [threading.Thread(target=feed.run,args=(route,suffix),daemon=True)
@@ -179,15 +220,32 @@ def main():
                     print("PAPER MODE · WS book/trades METUSDT",book)
                     return
             try:
-                book = parse_book(bot.market("v1/ticker/bookTicker",symbol="METUSDT"))
-            except bot.DATA_ERRORS as exc:
+                book = parse_book(api.call("book",symbol="METUSDT") if api else
+                                  bot.market("v1/ticker/bookTicker",symbol="METUSDT"))
+            except (*bot.DATA_ERRORS, BinanceError) as exc:
                 raise SystemExit(f"PAPER MODE · no confirmed WebSocket feed; REST {type(exc).__name__}") from None
             print("PAPER MODE · REST METUSDT; WebSocket unconfirmed",book)
             return
-        with bot.database(args.db) as db:
-            threading.Thread(target=notify_loop,args=(args.db,bot.telegram_sender(),feed.stop),
+        with execution_mode.worker_lock(path), bot.database(path) as db:
+            execution_mode.bind(db,mode)
+            stream = None
+            execution = None
+            if api:
+                db.executescript(VENUE_SCHEMA)
+                stream = AccountStream(mode,api,path,feed.changed)
+                execution = BinanceExecution(mode,api,stream)
+                try:
+                    execution.account(db)
+                except BinanceError as exc:
+                    execution.block(db,"startup",int(time.time()),exc.code)
+                threading.Thread(target=stream.run,daemon=True).start()
+            threading.Thread(target=notify_loop,args=(path,bot.telegram_sender(mode.name),feed.stop,mode.name),
                              daemon=True).start()
-            run(db,feed)
+            try:
+                run(db,feed,execution,api)
+            finally:
+                if stream:
+                    stream.stop.set()
     finally:
         feed.stop.set()
 

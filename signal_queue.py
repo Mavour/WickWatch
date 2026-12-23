@@ -13,6 +13,9 @@ CREATE INDEX IF NOT EXISTS execution_pending ON execution_events(consumed_at,rec
 CREATE TABLE IF NOT EXISTS execution_kv(key TEXT PRIMARY KEY,value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS execution_notices(
  id TEXT PRIMARY KEY, trade_id TEXT, event TEXT, note TEXT, done INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS venue_orders(
+ client_id TEXT PRIMARY KEY, signal_id TEXT, symbol TEXT, role TEXT, request TEXT,
+ status TEXT, exchange_id TEXT, response TEXT, stamp INTEGER, UNIQUE(signal_id,role));
 CREATE TABLE IF NOT EXISTS entry_candidates(
  id TEXT PRIMARY KEY, symbol TEXT NOT NULL, reclaim INTEGER NOT NULL,
  retest INTEGER NOT NULL, expires INTEGER NOT NULL);
@@ -63,24 +66,27 @@ def set_value(db, key, value):
 
 
 class SignalPublisher:
-    def accept(self, db, key, symbol, now, decision, *, evaluated_at=None):
+    def accept(self, db, key, symbol, now, decision, *, evaluated_at=None, venue_fee=None):
         s = decision.setup
         target = decision.levels.high if s.side == 1 else decision.levels.low
-        gross = s.side * (target-s.quote) / (s.side*(s.quote-s.stop))
+        reward, risk = s.side*(target-s.quote), s.side*(s.quote-s.stop)
+        gross = reward/risk
+        net = (net_rr(s.quote,s.stop,target,s.side) if venue_fee is None else
+               (reward-venue_fee*(s.quote+target))/(risk+venue_fee*(s.quote+s.stop)))
         event = dict(signal_id=key, strategy_version=VERSION, symbol=symbol, direction=decision.code,
                      signal_timestamp=evaluated_at if evaluated_at is not None else now,
                      valid_until=s.expires, entry_reference=s.quote, entry_min=s.entry_min,
                      entry_max=s.entry_max, stop_loss=s.stop, tp1=decision.levels.mid, tp2=target,
-                     rr_gross=gross, rr_net=net_rr(s.quote,s.stop,target,s.side),
+                     rr_gross=gross, rr_net=net,
                      reclaim_timestamp=s.confirmed, retest_timestamp=s.retest)
         return put(db, key, symbol, "ENTRY_READY", event, now)
 
 
-def publish(db, key, symbol, now, decision):
+def publish(db, key, symbol, now, decision, venue_fee=None):
     if db.execute("SELECT 1 FROM paper_signals WHERE id=? UNION ALL "
                   "SELECT 1 FROM deliveries WHERE id=?",(key,key)).fetchone():
         return False
-    if not SignalPublisher().accept(db,key,symbol,now,decision):
+    if not SignalPublisher().accept(db,key,symbol,now,decision,venue_fee=venue_fee):
         return False
     db.execute("INSERT OR IGNORE INTO alert_info VALUES (?,?,?,?,?,1,0)",
                (key,symbol,now,decision.code,decision.setup.confirmed))
@@ -130,7 +136,10 @@ def consume(db, now):
 
 def terminate_pending(db,key,status,now,reason):
     if db.execute("UPDATE paper_trades SET status=?,closed_at=?,reason=? WHERE id=? "
-                  "AND status IN ('WAIT_FILL','PENDING')",(status,now,reason,key)).rowcount:
+                  "AND status IN ('WAIT_FILL','PENDING') AND NOT EXISTS "
+                  "(SELECT 1 FROM venue_orders WHERE signal_id=? AND role='ENTRY' "
+                  "AND status NOT IN ('REJECTED','NO_FILL'))",
+                  (status,now,reason,key,key)).rowcount:
         reject(db,key,now,"EXPIRED" if status == "EXPIRED" else reason)
         db.execute("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",
                    (f"paper:{key}:{status}",key,status,reason))

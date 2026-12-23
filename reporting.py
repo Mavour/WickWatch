@@ -39,6 +39,14 @@ def trade_detail(db, key):
              f"Selesai {stamp(closed)}" + (f" · {escape(reason)}" if reason else "")]
     if rejection:
         lines.append(f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}")
+    if signal_queue.get(db,"venue",["paper"])[0] != "paper":
+        for role,cid,exchange,state in db.execute(
+                "SELECT role,client_id,exchange_id,status FROM venue_orders WHERE signal_id=? ORDER BY rowid",(key,)):
+            lines.append(f"{role} · {escape(exchange or cid)} · {escape(state)}")
+        attempt = db.execute("SELECT stamp FROM venue_orders WHERE signal_id=? AND role='ENTRY'",
+                             (key,)).fetchone()
+        if attempt and sent and filled:
+            lines.append(f"Latensi sinyal ke fill {max(0,filled-sent)}s · Intent {stamp(attempt[0])}")
     net = ledger(db, key)
     if state in ("OPEN", "TP1_PARTIAL", "CLOSED"):
         lines.append(f"Net tercatat {net:+.4f} USDT · {net/D(risk):+.2f}R")
@@ -99,13 +107,23 @@ def stats(db, now, window):
 
 
 def reply(db, now, command, arg):
+    venue = signal_queue.get(db,"venue",["paper"])[0]
+    label = f"{venue.upper()} MODE"
     if command in ("pause","resume"):
         paused = command == "pause"
         with db:
             signal_queue.set_value(db,"paused",paused)
-        return ("<b>PAPER MODE · Entry dijeda</b>\nPosisi terbuka tetap dipantau." if paused else
-                "<b>PAPER MODE · Entry dilanjutkan</b>\nBatas risiko harian tetap berlaku.")
+        block = signal_queue.get(db,"venue_block")
+        return (f"<b>{label} · Entry dijeda</b>\nPosisi terbuka tetap dipantau." if paused else
+                f"<b>{label} · Entry dilanjutkan sesuai batas risiko</b>\n" +
+                (f"Blokir keselamatan tetap aktif · {escape(str(block))}" if block
+                 else "Batas risiko harian tetap berlaku."))
     if command == "risk":
+        if venue != "paper":
+            from execution_mode import load
+            mode = load()
+            return (f"<b>{label} · Risiko</b>\nRisiko entry {mode.risk:.2%} · Eksposur {mode.exposure:.2%}\n"
+                    f"Batas rugi harian {mode.daily_loss:.2%} · Leverage maksimum {mode.leverage}×")
         total,daily,depth,latency = limits()
         capital,risk,_,fee,slip,funding = settings()
         return (f"<b>PAPER MODE · Risiko</b>\nModal {capital:f} USDT · Risiko {risk:.2%} per posisi\n"
@@ -120,10 +138,12 @@ def reply(db, now, command, arg):
         book_stamp = health.get("last_quote",0)
         last = f"{now-book_stamp}s" if book_stamp else "—"
         ws = health.get("ws",{})
-        return (f"<b>PAPER MODE · Health</b>\nWorker {status} · Queue {pending}\n"
+        extra = (f"\nUser stream {'online' if health.get('account_ws') else 'offline'} · "
+                 f"Blokir {escape(str(signal_queue.get(db,'venue_block','—')))}" if venue != "paper" else "")
+        return (f"<b>{label} · Health</b>\nWorker {status} · Queue {pending}\n"
                 f"WS book {'online' if ws.get('public') else 'offline'} · trades "
                 f"{'online' if ws.get('market') else 'offline'}\n"
-                f"Sumber {source} · Umur quote {last} · Error {health.get('error','—')}")
+                f"Sumber {source} · Umur quote {last} · Error {health.get('error','—')}" + extra)
     if command == "trade":
         return trade_detail(db, arg) if arg else "Contoh /trade METUSDT:1797811200. Lihat /trades."
     if command == "stats":
@@ -142,6 +162,14 @@ def reply(db, now, command, arg):
             lines.append(f"<code>{escape(key)}</code> · {state}\nEntry {number(entry)} · SL {number(stop)}"
                          f" · Exit {number(exit_row[0] if exit_row else None)} · {result}")
         return "\n\n".join(lines + ["Detail dengan /trade ID"])
+    if venue != "paper":
+        positions = [f"<code>{escape(key)}</code> · {state} · Sisa {number(qty)} · Mark {number(mark)}"
+                     for key,state,qty,mark in db.execute("SELECT id,status,remaining,mark FROM paper_trades "
+                                                        "WHERE status IN ('OPEN','TP1_PARTIAL')")]
+        account = signal_queue.get(db,"venue_balance",{})
+        summary = (f"Saldo tersedia {account['available']} · Equity {account['equity']} USDT\n"
+                   f"Snapshot {stamp(account['stamp'])}\n") if account and command == "paper" else ""
+        return f"<b>{label}</b>\n"+summary+("\n".join(positions) or "Belum ada posisi terkonfirmasi.")
     cash = balance(db)
     pnl = D(0)
     positions = []

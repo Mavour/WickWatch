@@ -92,7 +92,7 @@ def rejected(bars, level, side):
     return blocked
 
 
-def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None):
+def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_fee=None):
     local = datetime.fromtimestamp(now, WITA)
     week = monday(now)
     bars = [b for b in candles if b.end <= now]
@@ -168,13 +168,16 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None):
         if side * (level - reference) > 0 and side * (levels.mid - level) > 0:
             if rejected(bars[672:], level, side):
                 return skip("WEEKLY_REJECTION")
-    checked = executable_entry(quote,now,context,target,tick,rules=rules)
+    checked = executable_entry(quote,now,context,target,tick,rules=rules,
+                               model="limit_ioc" if venue_fee is not None else None,venue_fee=venue_fee)
     if checked.reason != "OK":
         legacy = {"PRICE_OUTSIDE_ZONE":"WAIT_ENTRY_BAND","LOW_RR":"LOW_RR_QUOTE"}
         return skip(checked.reason if rules else legacy.get(checked.reason,checked.reason))
     direction = "LONG" if long else "SHORT"
     expiry = datetime.fromtimestamp(retest.end + cfg.ENTRY_SECONDS, WITA)
-    execution_line = (f"Estimasi fill paper: {checked.price:f} USDT\n" if rules else "")
+    execution_line = (f"Estimasi fill: {checked.price:f} USDT\n" if rules else "")
+    net = (net_rr(price,stop,target,side) if venue_fee is None else
+           (reward - venue_fee*(price+target))/(risk+venue_fee*(price+stop)))
     message = (
         f"[{symbol}] {direction} | Monday CRT\n"
         f"{local:%d/%m/%Y %H:%M:%S} WITA\n\n"
@@ -184,7 +187,7 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None):
         f"SL: {stop:f} USDT\n"
         f"TP1: {levels.mid:f} USDT ({side*(levels.mid/price-1):+.2%})\n"
         f"TP2: {target:f} USDT ({side*(target/price-1):+.2%})\n"
-        f"R:R aktual TP2: {reward / risk:.2f}R bruto · {net_rr(price, stop, target, side):.2f}R net estimasi\n"
+        f"R:R aktual TP2: {reward / risk:.2f}R bruto · {net:.2f}R net estimasi\n"
         f"Valid sampai: {expiry:%d/%m %H:%M} WITA\n\n"
         f"Sweep {extreme:f} | Reclaim 4H di {edge:f}\n"
         f"Retest 15m: {datetime.fromtimestamp(retest.end, WITA):%d/%m %H:%M} WITA\n\n"
@@ -193,7 +196,7 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None):
         f"- Close 15m {'di bawah' if long else 'di atas'} {edge:f}\n"
         f"- Lewat {expiry:%d/%m %H:%M} WITA\n\n"
         f"Quote acuan, fill tidak dijamin. Jangan kejar harga di luar zona.\n"
-        f"Paper {symbol}:{week} · Menunggu quote berikutnya\n"
+        f"{'Paper ' if venue_fee is None else ''}{symbol}:{week} · Menunggu quote berikutnya\n"
         f"https://www.binance.com/en/futures/{symbol}"
     )
     return Decision(direction, levels, message, context)

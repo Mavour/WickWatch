@@ -87,7 +87,8 @@ def remove(db, symbol):
                                    "AND kind='ENTRY_READY' AND consumed_at IS NULL",(symbol,)).fetchall():
                 signal_queue.put(db,key,symbol,"INVALIDATED",{"reason":"Dihapus dari watchlist"},now)
             db.execute("UPDATE paper_trades SET status='CANCELLED',closed_at=?,reason='Dihapus dari watchlist' "
-                       "WHERE status IN ('WAIT_FILL','PENDING') AND id IN "
+                       "WHERE status IN ('WAIT_FILL','PENDING') AND NOT EXISTS "
+                       "(SELECT 1 FROM venue_orders WHERE signal_id=paper_trades.id) AND id IN "
                        "(SELECT id FROM paper_signals WHERE symbol=?)",(now,symbol))
             return f"{symbol} dihapus. Posisi paper terbuka tetap dipantau."
         db.execute("UPDATE paper_trades SET status=CASE status WHEN 'PENDING' THEN 'CANCELLED' "

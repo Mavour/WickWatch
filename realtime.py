@@ -60,7 +60,8 @@ def parse_book(item):
 
 
 class PublicFeed:
-    def __init__(self):
+    def __init__(self, host="wss://fstream.binance.com"):
+        self.host = host
         self.lock = threading.Lock()
         self.symbols = ()
         self.books = {}
@@ -110,7 +111,7 @@ class PublicFeed:
             streams = "/".join(f"{s.lower()}@{suffix}" for s in symbols)
             try:
                 with_socket = websocket.create_connection(
-                    f"wss://fstream.binance.com/{route}/stream?streams={streams}", timeout=5)
+                    f"{self.host}/{route}/stream?streams={streams}", timeout=5)
                 try:
                     self.connected[route] = True
                     while self.symbols == symbols and not self.stop.is_set():

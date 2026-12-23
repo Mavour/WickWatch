@@ -56,7 +56,7 @@ class EntryCheck(NamedTuple):
 
 
 def executable_entry(quote, now, setup, target, tick, *, rules=None,
-                     qty_limit=None, risk_budget=None, cash=None, model=None):
+                     qty_limit=None, risk_budget=None, cash=None, model=None, venue_fee=None):
     """A single pricing and liquidity check for alert and fill."""
     if now > setup.expires:
         return EntryCheck("EXPIRED")
@@ -72,7 +72,10 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
         return EntryCheck("PRICE_OUTSIDE_ZONE")
     if 2*(quote.ask-quote.bid) > D(config.MAX_SPREAD)*(quote.ask+quote.bid):
         return EntryCheck("WIDE_SPREAD")
-    _, _, _, fee, slip, _ = settings()
+    if venue_fee is None:
+        _, _, _, fee, slip, _ = settings()
+    else:
+        fee, slip = venue_fee, D(0)
     mode = model or os.getenv("PAPER_ENTRY_MODEL","market")
     if mode not in ("market","limit_ioc"):
         raise ValueError("PAPER_ENTRY_MODEL must be market or limit_ioc")
@@ -91,7 +94,7 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
         return EntryCheck("LOW_RR",entry)
     if not rules:
         return EntryCheck("OK",entry,loss_per_unit=loss)
-    depth = (quote.ask_qty if side == 1 else quote.bid_qty)*limits()[2]
+    depth = (quote.ask_qty if side == 1 else quote.bid_qty)*(limits()[2] if venue_fee is None else D(1))
     if risk_budget is not None:
         qty_limit = min(risk_budget/loss,cash/(entry*(1+fee)))
     qty = quantize_step(min(depth,qty_limit) if qty_limit is not None else depth,rules.step)

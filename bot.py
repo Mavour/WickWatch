@@ -18,6 +18,7 @@ from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import config
+import execution_mode
 import tracking
 import watchlist
 from paper import PaperExecution, migrate
@@ -172,7 +173,7 @@ def telegram_call(token, method, **fields):
     return data["result"]
 
 
-def telegram_sender():
+def telegram_sender(mode="paper"):
     token = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
     chat = os.getenv("TELEGRAM_CHAT_ID", "").strip()
     if not token or not chat:
@@ -185,7 +186,7 @@ def telegram_sender():
             message = telegram_alert(message)
             options["reply_markup"] = json.dumps({"inline_keyboard": [
                 [{"text": "Chart Binance", "url": chart}],
-                [{"text": "Paper trading", "callback_data": "paper"},
+                [{"text": "Portfolio", "callback_data": "paper"},
                  {"text": "Statistik", "callback_data": "stats"}],
             ]})
         if message == MENU:
@@ -193,8 +194,11 @@ def telegram_sender():
                 "keyboard": [["/status", "/range", "/ping"], ["/met", "/hype", "/sol"]],
                 "resize_keyboard": True,
             })
-        if "PAPER MODE" not in message:
-            message = "<b>PAPER MODE</b>\n" + message
+        label = f"{mode.upper()} MODE"
+        if mode != "paper":
+            message = message.replace("PAPER MODE",label)
+        if label not in message:
+            message = f"<b>{label}</b>\n" + message
         result = telegram_call(token, "sendMessage", chat_id=chat, text=message,
                                parse_mode="HTML", disable_web_page_preview="true", **options)
         message_id = result["message_id"]
@@ -306,10 +310,10 @@ def send_command_reply(db, key, reply, send):
         deliver(db, key if index == 0 else f"{key}:{index}", chunk, send)
 
 
-def listen_status(send):
+def listen_status(send, path="telegram.sqlite"):
     token = os.environ["TELEGRAM_BOT_TOKEN"].strip()
     chat = os.environ["TELEGRAM_CHAT_ID"].strip()
-    db = sqlite3.connect("telegram.sqlite", timeout=10)
+    db = sqlite3.connect(path, timeout=10)
     offset = 0
     menu_at = 0
     while True:
@@ -724,8 +728,13 @@ def main():
         return replay(args.replay)
     if args.telegram and args.once:
         parser.error("Gunakan worker paper untuk mode Telegram, atau --once untuk dry run.")
-    send = telegram_sender() if args.telegram else print
-    db = database("telegram.sqlite" if args.telegram else "dry-run.sqlite")
+    mode = execution_mode.load() if args.telegram else None
+    if mode:
+        execution_mode.verify_switch(mode.database)
+    send = (telegram_sender() if mode.name=="paper" else telegram_sender(mode.name)) if mode else print
+    db = database(mode.database if mode else "dry-run.sqlite")
+    if mode:
+        execution_mode.bind(db,mode)
     if args.once:
         return cycle(db, send, once=True)
     split = args.split_paper or args.telegram
@@ -733,7 +742,7 @@ def main():
         with db:
             signal_queue.set_value(db,"mode","split")
     if args.telegram and os.environ["TELEGRAM_CHAT_ID"].strip().isdecimal():
-        threading.Thread(target=listen_status, args=(send,), daemon=True).start()
+        threading.Thread(target=listen_status, args=(send,mode.database), daemon=True).start()
     if split:
         monitor(db, send, split=True)
     else:
