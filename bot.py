@@ -344,6 +344,8 @@ def database(path):
         CREATE TABLE IF NOT EXISTS decisions(
           symbol TEXT, evaluated_at INTEGER, code TEXT, last_price TEXT);
     """ + tracking.SCHEMA + watchlist.SCHEMA + signal_queue.SCHEMA)
+    import settings_store
+    db.executescript(settings_store.SCHEMA)
     watchlist.seed(db)
     migrate(db)
     return db
@@ -735,6 +737,10 @@ def main():
     db = database(mode.database if mode else "dry-run.sqlite")
     if mode:
         execution_mode.bind(db,mode)
+    # Initialize persisted settings once (honors existing owner env; no history reset).
+    if isinstance(db, sqlite3.Connection):
+        import settings_store
+        settings_store.init_runtime(db, int(time.time()))
     if args.once:
         return cycle(db, send, once=True)
     split = args.split_paper or args.telegram

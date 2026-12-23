@@ -14,33 +14,42 @@ def setting(name, default):
     return value
 
 
-def settings():
-    capital, risk = setting("CAPITAL", "100"), setting("RISK", ".01")
-    maker, taker = setting("MAKER", ".0002"), setting("TAKER", ".0005")
-    slip, funding = setting("SLIPPAGE", ".0002"), setting("FUNDING_8H", "0")
-    if capital <= 0 or not 0 < risk <= 1 or not all(0 <= x < 1 for x in (maker, taker, slip)):
-        raise ValueError("Invalid paper risk or cost settings")
-    return capital, risk, maker, taker, slip, funding
+def settings(db=None, now=None):
+    if db is None:
+        capital, risk = setting("CAPITAL", "100"), setting("RISK", ".01")
+        maker, taker = setting("MAKER", ".0002"), setting("TAKER", ".0005")
+        slip, funding = setting("SLIPPAGE", ".0002"), setting("FUNDING_8H", "0")
+        if capital <= 0 or not 0 < risk <= 1 or not all(0 <= x < 1 for x in (maker, taker, slip)):
+            raise ValueError("Invalid paper risk or cost settings")
+        return capital, risk, maker, taker, slip, funding
+    import settings_store
+    return settings_store.paper_settings(db, now)
 
 
 def adjusted(quote, side, slip):
     return quote * (1 + side * slip)
 
 
-def limits():
-    values = (setting("TOTAL_RISK", ".03"), setting("DAILY_LOSS", ".03"),
-              setting("DEPTH_FRACTION", ".25"), setting("LATENCY_SECONDS", "1"))
-    if not all(0 < x <= 1 for x in values[:3]) or values[3] < 0:
-        raise ValueError("Invalid paper execution limits")
-    return values
+def limits(db=None, now=None):
+    if db is None:
+        values = (setting("TOTAL_RISK", ".03"), setting("DAILY_LOSS", ".03"),
+                  setting("DEPTH_FRACTION", ".25"), setting("LATENCY_SECONDS", "1"))
+        if not all(0 < x <= 1 for x in values[:3]) or values[3] < 0:
+            raise ValueError("Invalid paper execution limits")
+        return values
+    import settings_store
+    return settings_store.paper_limits(db, now)
 
 
 def quantize_step(value, step, up=False):
     return (value/step).to_integral_value(rounding=ROUND_CEILING if up else ROUND_FLOOR)*step
 
 
-def net_rr(entry, stop, target, side):
-    _, _, _, fee, slip, _ = settings()
+def net_rr(entry, stop, target, side, *, db=None, now=None, fee=None, slip=None):
+    if fee is None or slip is None:
+        _, _, _, fee0, slip0, _ = settings(db, now)
+        fee = fee0 if fee is None else fee
+        slip = slip0 if slip is None else slip
     fill = adjusted(entry, side, slip)
     def net(exit_quote):
         exit_price = adjusted(exit_quote, -side, slip)
@@ -56,7 +65,8 @@ class EntryCheck(NamedTuple):
 
 
 def executable_entry(quote, now, setup, target, tick, *, rules=None,
-                     qty_limit=None, risk_budget=None, cash=None, model=None, venue_fee=None):
+                     qty_limit=None, risk_budget=None, cash=None, model=None, venue_fee=None,
+                     db=None, settings_now=None):
     """A single pricing and liquidity check for alert and fill."""
     if now > setup.expires:
         return EntryCheck("EXPIRED")
@@ -73,14 +83,19 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
     if 2*(quote.ask-quote.bid) > D(config.MAX_SPREAD)*(quote.ask+quote.bid):
         return EntryCheck("WIDE_SPREAD")
     if venue_fee is None:
-        _, _, _, fee, slip, _ = settings()
+        _, _, _, fee, slip, _ = settings(db, settings_now)
     else:
         fee, slip = venue_fee, D(0)
-    mode = model or os.getenv("PAPER_ENTRY_MODEL","market")
-    if mode not in ("market","limit_ioc"):
+    if model is None:
+        if db is None:
+            model = os.getenv("PAPER_ENTRY_MODEL","market")
+        else:
+            import settings_store
+            model = settings_store.entry_model(db, settings_now)
+    if model not in ("market","limit_ioc"):
         raise ValueError("PAPER_ENTRY_MODEL must be market or limit_ioc")
     entry = reference
-    if rules and mode == "market":
+    if rules and model == "market":
         entry = quantize_step(adjusted(reference,side,slip),tick,up=side==1)
     if not setup.entry_min <= entry <= setup.entry_max:
         return EntryCheck("SLIPPAGE_OUTSIDE_ZONE",entry)
@@ -94,7 +109,8 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
         return EntryCheck("LOW_RR",entry)
     if not rules:
         return EntryCheck("OK",entry,loss_per_unit=loss)
-    depth = (quote.ask_qty if side == 1 else quote.bid_qty)*(limits()[2] if venue_fee is None else D(1))
+    depth_frac = limits(db, settings_now)[2] if venue_fee is None else D(1)
+    depth = (quote.ask_qty if side == 1 else quote.bid_qty)*depth_frac
     if risk_budget is not None:
         qty_limit = min(risk_budget/loss,cash/(entry*(1+fee)))
     qty = quantize_step(min(depth,qty_limit) if qty_limit is not None else depth,rules.step)

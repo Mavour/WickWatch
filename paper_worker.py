@@ -15,6 +15,7 @@ from paper import PaperExecution, entry_budget
 from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
 import signal_queue
+import settings_store
 from strategy import STEP, Decision, evaluate, monday
 
 
@@ -70,9 +71,9 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None):
             signal_queue.publish(db,key,symbol,now,decision,venue_fee=mode.fee)
         db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
-    budget,cash = entry_budget(db)
+    budget,cash = entry_budget(db, now)
     target = decision.levels.high if setup.side == 1 else decision.levels.low
-    check = executable_entry(book,now,setup,target,rules.tick,rules=rules,risk_budget=budget,cash=cash)
+    check = executable_entry(book,now,setup,target,rules.tick,rules=rules,risk_budget=budget,cash=cash,db=db,settings_now=now)
     if check.reason != "OK":
         signal_queue.reject(db,key,now,check.reason,book)
         return
@@ -228,6 +229,7 @@ def main():
             return
         with execution_mode.worker_lock(path), bot.database(path) as db:
             execution_mode.bind(db,mode)
+            settings_store.init_runtime(db, int(time.time()))
             stream = None
             execution = None
             if api:

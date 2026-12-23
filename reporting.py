@@ -124,8 +124,8 @@ def reply(db, now, command, arg):
             mode = load()
             return (f"<b>{label} · Risiko</b>\nRisiko entry {mode.risk:.2%} · Eksposur {mode.exposure:.2%}\n"
                     f"Batas rugi harian {mode.daily_loss:.2%} · Leverage maksimum {mode.leverage}×")
-        total,daily,depth,latency = limits()
-        capital,risk,_,fee,slip,funding = settings()
+        total,daily,depth,latency = limits(db, now)
+        capital,risk,_,fee,slip,funding = settings(db, now)
         return (f"<b>PAPER MODE · Risiko</b>\nModal {capital:f} USDT · Risiko {risk:.2%} per posisi\n"
                 f"Risiko total {total:.2%} · Batas rugi harian {daily:.2%}\n"
                 f"Latensi {latency:f}s · Maksimum {depth:.0%} kedalaman bid/ask\n"
@@ -187,6 +187,6 @@ def reply(db, now, command, arg):
     anchor = signal_queue.get(db,"equity:"+day)
     drawdown = max(D(0),D(anchor)-cash-pnl) if anchor is not None else D(0)
     return (f"<b>PAPER MODE · Portfolio</b>\nSaldo {cash:.4f} · Equity {cash+pnl:.4f} USDT\n"
-            f"Realized P&amp;L {cash-settings()[0]:+.4f} · Unrealized {pnl:+.4f} USDT\n"
+            f"Realized P&amp;L {cash-settings(db, now)[0]:+.4f} · Unrealized {pnl:+.4f} USDT\n"
             f"Drawdown dari awal hari {drawdown:.4f} USDT\n"
             f"Posisi open {len(positions)}\n" + "\n".join(positions))

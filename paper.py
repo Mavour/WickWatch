@@ -64,15 +64,15 @@ def fill(db, key, kind, stamp, price, qty, fee, funding, pnl):
                (key, kind, stamp, *map(str, (price, qty, fee, funding, pnl))))
 
 
-def balance(db):
-    capital = settings()[0]
+def balance(db, now=None):
+    capital = settings(db, now)[0]
     return capital + sum((D(pnl) for pnl, in db.execute(
         "SELECT f.pnl FROM paper_fills f JOIN paper_trades t ON t.id=f.trade_id "
         "WHERE t.status IN ('OPEN','TP1_PARTIAL','CLOSED')")), D(0))
 
 
-def equity(db):
-    return balance(db) + sum((D(q)*(side*(adjusted(D(mark),-side,D(slip))-D(entry))
+def equity(db, now=None):
+    return balance(db, now) + sum((D(q)*(side*(adjusted(D(mark),-side,D(slip))-D(entry))
                              -adjusted(D(mark),-side,D(slip))*D(fee))
                             for side,q,entry,mark,slip,fee in db.execute(
         "SELECT side,remaining,entry,mark,slip,taker FROM paper_trades JOIN paper_signals USING(id) "
@@ -80,25 +80,25 @@ def equity(db):
 
 
 def daily_blocked(db, now):
-    current = equity(db)
+    current = equity(db, now)
     day_key = "equity:" + datetime.fromtimestamp(now,WITA).date().isoformat()
     anchor = signal_queue.get(db,day_key)
     if anchor is None:
         signal_queue.set_value(db,day_key,current)
         anchor = current
-    if current <= D(anchor)*(1-limits()[1]):
+    if current <= D(anchor)*(1-limits(db, now)[1]):
         signal_queue.set_value(db,"daily_kill",day_key)
     return signal_queue.get(db,"daily_kill") == day_key
 
 
-def entry_budget(db):
-    current = equity(db)
+def entry_budget(db, now=None):
+    current = equity(db, now)
     open_rows = db.execute("SELECT entry,remaining,qty,risk FROM paper_trades "
                            "WHERE status IN ('OPEN','TP1_PARTIAL')").fetchall()
     reserved = sum((D(entry)*D(left) for entry,left,_,_ in open_rows),D(0))
     open_risk = sum((D(risk)*D(left)/D(qty) for _,left,qty,risk in open_rows),D(0))
-    return (max(D(0),min(current*settings()[1],current*limits()[0]-open_risk)),
-            max(D(0),min(current,balance(db))-reserved))
+    return (max(D(0),min(current*settings(db, now)[1],current*limits(db, now)[0]-open_risk)),
+            max(D(0),min(current,balance(db, now))-reserved))
 
 
 class PaperExecution:
@@ -163,10 +163,10 @@ class PaperExecution:
             if (decision.setup.stop != stop or decision.levels.mid != tp1
                     or (decision.levels.high if side == 1 else decision.levels.low) != tp2):
                 return finish("CANCELLED", "Level berubah sejak alert")
-            _, risk_fraction, _, fee, slip, rate = settings()
+            _, risk_fraction, _, fee, slip, rate = settings(db, now)
             entry = adjusted(quote.ask if side == 1 else quote.bid, side, slip)
             if rules:
-                latency = limits()[3]
+                latency = limits(db, now)[3]
                 if db.execute("SELECT 1 FROM execution_events WHERE signal_id=? AND "
                               "kind IN ('INVALIDATED','EXPIRED')",(key,)).fetchone():
                     return finish("CANCELLED","Setup dibatalkan oleh strategy worker")
@@ -187,7 +187,7 @@ class PaperExecution:
                     return finish("REJECTED","Sudah ada posisi untuk aset ini")
                 if daily_blocked(db,now):
                     return finish("REJECTED","Batas rugi harian paper tercapai")
-                budget,cash = entry_budget(db)
+                budget,cash = entry_budget(db, now)
                 if budget <= 0 or cash <= 0:
                     return finish("REJECTED","Batas modal atau risiko portofolio")
                 checked_entry = executable_entry(quote,now,s._replace(entry_min=lower,entry_max=upper,
@@ -264,7 +264,7 @@ class PaperExecution:
             fingerprint = [str(mark),str(depth_qty),quote.sequence]
             if signal_queue.get(db,"depth:"+key) == fingerprint:
                 return
-            visible = depth_qty*limits()[2]
+            visible = depth_qty*limits(db, now)[2]
             size = quantize_step(min(size,visible),rules.step)
             if size <= 0:
                 if remaining < rules.step:
