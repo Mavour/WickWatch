@@ -138,7 +138,7 @@ def terminate_pending(db,key,status,now,reason):
     if db.execute("UPDATE paper_trades SET status=?,closed_at=?,reason=? WHERE id=? "
                   "AND status IN ('WAIT_FILL','PENDING') AND NOT EXISTS "
                   "(SELECT 1 FROM venue_orders WHERE signal_id=? AND role='ENTRY' "
-                  "AND status NOT IN ('REJECTED','NO_FILL'))",
+                  "AND status NOT IN ('REJECTED','NO_FILL','MISSING'))",
                   (status,now,reason,key,key)).rowcount:
         reject(db,key,now,"EXPIRED" if status == "EXPIRED" else reason)
         db.execute("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",

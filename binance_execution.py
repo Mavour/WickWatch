@@ -1,4 +1,4 @@
-"""Exchange-confirmed execution using the same strategy outbox and isolated journal."""
+﻿"""Exchange-confirmed execution using the same strategy outbox and isolated journal."""
 
 from datetime import datetime
 from decimal import Decimal as D
@@ -103,8 +103,7 @@ class BinanceExecution:
             if old[0] == "REJECTED":
                 raise BinanceError("PREVIOUS_REJECTION")
             if replace_missing and old[0] == "MISSING":
-                # Caller confirmed the exchange has no record of this client id.
-                # Reuse the same client id so placement remains idempotent.
+                # Caller confirmed exchange has no record for this id. Reuse same client id (idempotent).
                 with db:
                     db.execute("UPDATE venue_orders SET status='INTENT',exchange_id=NULL,response=?,stamp=? "
                                "WHERE client_id=?",(json.dumps(params),now,cid))
@@ -287,6 +286,15 @@ class BinanceExecution:
         except BinanceError:
             self.block(db,key,now,"EMERGENCY_UNCONFIRMED")
 
+    def filled_qty(self, symbol, actual_order_id):
+        if not actual_order_id:
+            return D(0)
+        total = D(0)
+        for fill in self.api.call("trades",symbol=symbol,orderId=str(actual_order_id),limit=1000):
+            if str(fill.get("orderId")) == str(actual_order_id):
+                total += D(str(fill["qty"]))
+        return total
+
     def ensure_protection(self, db, key, symbol, side, signal, remaining, rules, now):
         """Ensure SL/remaining TP exits exist for an already-open verified position."""
         if remaining <= 0:
@@ -327,22 +335,86 @@ class BinanceExecution:
             if protective["algoStatus"] != "NEW":
                 return
 
-        # Place remaining TP legs only when their client IDs are definitively absent.
-        desired = []
-        half = quantize_step(D(signal["entry_qty"] if "entry_qty" in signal else "0")/2, rules.step)
         qty = D(signal.get("_entry_qty", "0"))
         if qty <= 0:
             qty = remaining
-        # Derive desired TP quantities from remaining position.
-        # If remaining is larger than one step (full position still open), place both halves.
-        # If remaining is roughly half (after TP1), place only TP2 for remaining.
         full_half = quantize_step(qty/2, rules.step)
+
+        tp1_outstanding = D(0)
+        place_tp1 = D(0)
         if remaining > full_half:
-            desired = [("TP1", full_half), ("TP2", remaining-full_half)]
+            tp1 = None
+            if "TP1" in orders:
+                cid, _ = orders["TP1"]
+                tp1 = self.lookup(db,cid,symbol,True,allow_missing=True)
+            if tp1 is None:
+                # No TP1 order exists at all. Only safe when full position is still open.
+                if remaining != qty:
+                    self.block(db,key,now,"TP_STATE_UNKNOWN")
+                    return
+                place_tp1 = full_half
+                tp2_amt = quantize_step(full_half, rules.step)
+            elif tp1.get("algoStatus") in ("NEW","TRIGGERING","TRIGGERED"):
+                actual_id = tp1.get("actualOrderId")
+                if actual_id:
+                    filled = self.filled_qty(symbol, actual_id)
+                else:
+                    # No actual order id means no fills can be proven; only safe when nothing has exited.
+                    if remaining != qty:
+                        self.block(db,key,now,"TP_STATE_UNKNOWN")
+                        return
+                    filled = D(0)
+                tp1_outstanding = max(D(0), full_half - filled)
+                if tp1_outstanding > remaining:
+                    self.block(db,key,now,"TP_SIZE_MISMATCH")
+                    return
+                tp2_amt = quantize_step(remaining - tp1_outstanding, rules.step)
+            elif tp1.get("algoStatus") in ALGO_TERMINAL:
+                actual_id = tp1.get("actualOrderId")
+                filled = self.filled_qty(symbol, actual_id) if actual_id else D(0)
+                if filled > 0:
+                    # TP1 partially/fully filled then terminal. We cannot resize a terminal TP1 in place.
+                    # Cover the exact remaining position with TP2 only (SL still active via closePosition).
+                    tp1_outstanding = D(0)
+                    place_tp1 = D(0)
+                    tp2_amt = quantize_step(remaining, rules.step)
+                elif remaining == qty:
+                    # No fills evidence but full position still open: full TP1 still needed.
+                    place_tp1 = full_half
+                    tp2_amt = quantize_step(full_half, rules.step)
+                else:
+                    # Terminal with no provable fills and position already partially reduced: unsafe to guess.
+                    self.block(db,key,now,"TP_STATE_UNKNOWN")
+                    return
+            else:
+                self.block(db,key,now,"TP1_STATUS_UNKNOWN")
+                return
         else:
-            desired = [("TP2", remaining)]
+            tp2_amt = quantize_step(remaining, rules.step)
+
+        desired = []
+        if place_tp1 > 0:
+            desired.append(("TP1", quantize_step(place_tp1, rules.step)))
+        if tp2_amt > 0:
+            desired.append(("TP2", tp2_amt))
+
+        desired_total = sum((a for _,a in desired), D(0)) + tp1_outstanding
+        if desired_total != remaining:
+            residue = remaining - desired_total
+            if abs(residue) < rules.step and desired:
+                role, amt = desired[-1]
+                adjusted = quantize_step(amt + residue, rules.step)
+                if adjusted >= 0 and (sum((a for r,a in desired[:-1]), D(0)) + tp1_outstanding + adjusted) == remaining:
+                    desired[-1] = (role, adjusted)
+                    desired_total = remaining
+            if desired_total != remaining:
+                self.block(db,key,now,"TP_SIZE_MISMATCH")
+                return
+
         for role, amount in desired:
-            if amount <= 0 or amount > remaining:
+            if amount <= 0:
+                continue
+            if role == "TP1" and "TP1" in orders and tp1_outstanding > 0:
                 continue
             if role in orders:
                 cid, status = orders[role]
@@ -351,22 +423,21 @@ class BinanceExecution:
                     pass  # definitively absent, safe to recreate with same id
                 elif existing.get("algoStatus") in ("NEW","TRIGGERING","TRIGGERED","FINISHED"):
                     continue
-                elif existing.get("algoStatus") in ALGO_TERMINAL and role == "TP1" and remaining > full_half:
-                    # TP1 absent/terminal while full position remains: do not guess; require operator.
-                    self.block(db,key,now,"TP_STATE_UNKNOWN")
-                    return
                 else:
+                    # terminal/missing handled above for TP1; TP2 terminal means don't duplicate blindly
+                    if role == "TP2" and existing.get("algoStatus") in ALGO_TERMINAL:
+                        self.block(db,key,now,"TP_STATE_UNKNOWN")
+                        return
                     continue
             target = quantize_step(D(signal[role.lower()]),rules.tick,up=side==1)
             try:
                 self.order(db,key,symbol,role,dict(base,type="TAKE_PROFIT_MARKET",
                            triggerPrice=format(target,"f"),quantity=format(amount,"f"),reduceOnly="true"),
                            now,replace_missing=True)
-            except BinanceError as exc:
+            except BinanceError:
                 # TP placement failure is risky but not the same as missing SL.
                 self.block(db,key,now,f"{role}_UNCONFIRMED")
                 return
-
     def recover(self, db, symbol, now, rules):
         if not rules:
             return
@@ -388,8 +459,22 @@ class BinanceExecution:
                         continue
                     result = self.lookup(db,client_id(self.mode.name,key,"ENTRY"),symbol,allow_missing=True)
                     if result is None:
-                        # Entry intent exists but exchange has no record. Leave pending unless it was
-                        # already cancelled/expired by normal validation.
+                        # Entry intent exists but exchange has no record. Only safe to close locally
+                        # after verifying account has no position and no open orders for this signal.
+                        pos = next((p for p in self.api.call("positions",symbol=symbol)
+                                    if p["symbol"]==symbol and D(p["positionAmt"])),None)
+                        regular = self.api.call("open")
+                        algos = self.api.call("algos")
+                        known_orders = {r[0] for r in db.execute("SELECT client_id FROM venue_orders WHERE signal_id=?",(key,))}
+                        has_open = any(o.get("clientOrderId") in known_orders for o in regular) or any(
+                            o.get("clientAlgoId") in known_orders for o in algos)
+                        if pos or has_open:
+                            self.block(db,key,now,"ENTRY_STATUS_UNKNOWN")
+                            continue
+                        if now > int(signal.get("valid_until", now)):
+                            with db:
+                                signal_queue.terminate_pending(db,key,"EXPIRED",now,"ENTRY_NOT_FOUND_AFTER_EXPIRY")
+                                self.notice(db,key,"EXPIRED","Entry IOC tidak tercatat di exchange setelah expiry; posisi flat terverifikasi.")
                         continue
                     self.protect_entry(db,key,symbol,side,result,signal,rules,now)
                     continue
