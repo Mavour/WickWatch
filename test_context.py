@@ -1,0 +1,41 @@
+from datetime import datetime
+from decimal import Decimal as D
+
+from crt_context import WINDOWS, reaction, sessions, window
+from strategy import STEP
+from test_worker import sample
+
+
+def stamp(date):
+    return int(datetime.fromisoformat(date+"T18:00:00+00:00").timestamp())
+
+
+def test_independent_dst():
+    for date,hours in [("2026-01-10",[8,14]),("2026-03-15",[8,13]),("2026-07-01",[7,13])]:
+        assert [next(window(WINDOWS[k],stamp(date)))[0]//3600%24 for k in ("london","new_york")] == hours
+
+
+def test_prior_sweep_requires_close_and_complete_session():
+    bars,book,d = sample()
+    t = book.time
+    spec = {"prior":"UTC,07:00,08:00"}
+    bars[-5:-1] = [b._replace(low=D(100)) for b in bars[-5:-1]]
+    bars[-1] = bars[-1]._replace(low=D(99),close=D(100))
+    assert sessions(bars,t,d.setup,spec,14)["events"][-1]["reclaim"] is None
+    bars[-1] = bars[-1]._replace(close=D(101))
+    event = next(e for e in sessions(bars,t,d.setup,spec,14)["events"] if e["side"]==1)
+    assert event["confluence"] and event["depth_atr"]>0
+    assert not sessions(bars[:-3]+bars[-2:],t,d.setup,spec,14)["ranges"]
+
+
+def test_reaction_closed_groups():
+    bars,_,d = sample()
+    bars = [b._replace(open=D(101),volume=D(10)) for b in bars]
+    bars[-5] = bars[-5]._replace(open=D(102))
+    bars[-4] = bars[-4]._replace(close=D(101))
+    bars[-3] = bars[-3]._replace(open=D(100))
+    bars[-2] = bars[-2]._replace(close=D(103))
+    info = reaction(bars,d.setup,d.levels,14)
+    assert info["engulf_30m"] and info["relative_volume"]==1
+    assert info["reclaim_depth"]==3 and info["wick_body"] is not None
+    assert reaction(bars[:-1],d.setup,d.levels,14)["engulf_30m"]

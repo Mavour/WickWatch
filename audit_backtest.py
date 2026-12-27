@@ -28,7 +28,7 @@ def archive_day(symbol, start, interval="15m"):
     url = f"https://data.binance.vision/data/futures/um/daily/klines/{symbol}/{interval}/{name}.zip"
     with urlopen(url, timeout=15) as response, ZipFile(BytesIO(response.read())) as archive:
         with archive.open(name + ".csv") as stream:
-            return [Bar(int(row[6])//1000+1, *map(D, row[2:5]))
+            return [Bar(int(row[6])//1000+1, *map(D, row[2:5]), D(row[1]), D(row[5]))
                     for row in csv.reader(TextIOWrapper(stream)) if row[0].isdigit()]
 
 

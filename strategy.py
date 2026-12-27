@@ -15,6 +15,8 @@ class Bar(NamedTuple):
     high: D
     low: D
     close: D
+    open: D | None = None
+    volume: D | None = None
 
 
 class Quote(NamedTuple):

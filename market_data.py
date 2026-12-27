@@ -27,7 +27,8 @@ def listed_ticks(items):
 def closed_bar(row):
     if row[0] % (STEP*1000) or row[6]+1 != row[0]+STEP*1000:
         raise ValueError("Invalid kline time")
-    return Bar(row[0]//1000+STEP, *map(D,row[2:5]))
+    return Bar(row[0]//1000+STEP, *map(D,row[2:5]),
+               D(row[1]) if row[1] else None, D(row[5]) if row[5] else None)
 
 
 def book_quote(book):
