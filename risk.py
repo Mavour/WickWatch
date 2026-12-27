@@ -87,7 +87,9 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
     else:
         fee, slip = venue_fee, D(0)
     if model is None:
-        if db is None:
+        if venue_fee is not None:
+            model = "limit_ioc"
+        elif db is None:
             model = os.getenv("PAPER_ENTRY_MODEL","market")
         else:
             import settings_store

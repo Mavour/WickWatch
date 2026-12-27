@@ -146,3 +146,20 @@ def test_signed_request_stays_on_demo():
     assert req.get_header("X-mbx-apikey") == "test-key"
     with pytest.raises(BinanceError,match="VENUE_MISMATCH"):
         api.call("permissions")
+
+
+def test_venue_validator_does_not_read_paper_runtime(monkeypatch):
+    import risk
+
+    def unexpected(*args, **kwargs):
+        raise AssertionError("Venue execution must not use PAPER settings")
+
+    _, book, decision = sample()
+    db = bot.database(":memory:")
+    monkeypatch.setattr(risk, "settings", unexpected)
+    monkeypatch.setattr(risk, "limits", unexpected)
+    book = type(book)(book.bid,book.ask,book.time+1,book.bid_qty,book.ask_qty,book.sequence)
+    result = risk.executable_entry(book,book.time,decision.setup,decision.levels.high,RULES.tick,
+                                   rules=RULES,venue_fee=D(".0005"),db=db)
+    assert result.reason == "OK"
+    assert result.price == book.ask
