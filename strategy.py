@@ -92,7 +92,7 @@ def rejected(bars, level, side):
     return blocked
 
 
-def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_fee=None):
+def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_fee=None, db=None):
     local = datetime.fromtimestamp(now, WITA)
     week = monday(now)
     bars = [b for b in candles if b.end <= now]
@@ -169,14 +169,15 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
             if rejected(bars[672:], level, side):
                 return skip("WEEKLY_REJECTION")
     checked = executable_entry(quote,now,context,target,tick,rules=rules,
-                               model="limit_ioc" if venue_fee is not None else None,venue_fee=venue_fee)
+                               model="limit_ioc" if venue_fee is not None else None,venue_fee=venue_fee,
+                               db=db, settings_now=now)
     if checked.reason != "OK":
         legacy = {"PRICE_OUTSIDE_ZONE":"WAIT_ENTRY_BAND","LOW_RR":"LOW_RR_QUOTE"}
         return skip(checked.reason if rules else legacy.get(checked.reason,checked.reason))
     direction = "LONG" if long else "SHORT"
     expiry = datetime.fromtimestamp(retest.end + cfg.ENTRY_SECONDS, WITA)
     execution_line = (f"Estimasi fill: {checked.price:f} USDT\n" if rules else "")
-    net = (net_rr(price,stop,target,side) if venue_fee is None else
+    net = (net_rr(price,stop,target,side,db=db,now=now) if venue_fee is None else
            (reward - venue_fee*(price+target))/(risk+venue_fee*(price+stop)))
     message = (
         f"[{symbol}] {direction} | Monday CRT\n"

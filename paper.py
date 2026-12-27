@@ -29,6 +29,8 @@ CREATE TABLE IF NOT EXISTS paper_fills(
  fee TEXT, funding TEXT, pnl TEXT, PRIMARY KEY(trade_id,kind,stamp));
 CREATE TABLE IF NOT EXISTS pre_entry_veto(
  symbol TEXT, confirmed INTEGER, PRIMARY KEY(symbol,confirmed));
+CREATE TABLE IF NOT EXISTS paper_margin(
+ id TEXT PRIMARY KEY, leverage INTEGER, margin TEXT, notional TEXT, liq_estimate TEXT);
 """
 
 
@@ -65,10 +67,13 @@ def fill(db, key, kind, stamp, price, qty, fee, funding, pnl):
 
 
 def balance(db, now=None):
+    import settings_store
     capital = settings(db, now)[0]
+    profile = settings_store._stored(db) or {}
+    epoch = int(profile["_capital_epoch"]) if profile.get("_capital_origin") == "owner" else -1
     return capital + sum((D(pnl) for pnl, in db.execute(
         "SELECT f.pnl FROM paper_fills f JOIN paper_trades t ON t.id=f.trade_id "
-        "WHERE t.status IN ('OPEN','TP1_PARTIAL','CLOSED')")), D(0))
+        "WHERE t.status IN ('OPEN','TP1_PARTIAL','CLOSED') AND f.stamp>=?",(epoch,))), D(0))
 
 
 def equity(db, now=None):
@@ -82,6 +87,10 @@ def equity(db, now=None):
 def daily_blocked(db, now):
     current = equity(db, now)
     day_key = "equity:" + datetime.fromtimestamp(now,WITA).date().isoformat()
+    import settings_store
+    profile = settings_store._stored(db) or {}
+    if profile.get("_capital_origin") == "owner":
+        day_key += f":{profile['_capital_epoch']}"
     anchor = signal_queue.get(db,day_key)
     if anchor is None:
         signal_queue.set_value(db,day_key,current)
@@ -93,10 +102,11 @@ def daily_blocked(db, now):
 
 def entry_budget(db, now=None):
     current = equity(db, now)
-    open_rows = db.execute("SELECT entry,remaining,qty,risk FROM paper_trades "
-                           "WHERE status IN ('OPEN','TP1_PARTIAL')").fetchall()
-    reserved = sum((D(entry)*D(left) for entry,left,_,_ in open_rows),D(0))
-    open_risk = sum((D(risk)*D(left)/D(qty) for _,left,qty,risk in open_rows),D(0))
+    open_rows = db.execute("SELECT entry,remaining,qty,risk,margin FROM paper_trades "
+                           "LEFT JOIN paper_margin USING(id) WHERE status IN ('OPEN','TP1_PARTIAL')").fetchall()
+    reserved = sum((D(margin)*D(left)/D(qty) if margin is not None else D(entry)*D(left)
+                    for entry,left,qty,_,margin in open_rows),D(0))
+    open_risk = sum((D(risk)*D(left)/D(qty) for _,left,qty,risk,_ in open_rows),D(0))
     return (max(D(0),min(current*settings(db, now)[1],current*limits(db, now)[0]-open_risk)),
             max(D(0),min(current,balance(db, now))-reserved))
 
@@ -166,6 +176,12 @@ class PaperExecution:
             _, risk_fraction, _, fee, slip, rate = settings(db, now)
             entry = adjusted(quote.ask if side == 1 else quote.bid, side, slip)
             if rules:
+                import settings_store
+                profile = settings_store._stored(db)
+                if profile and db.execute("SELECT COUNT(*) FROM paper_trades WHERE "
+                        "status IN ('OPEN','TP1_PARTIAL')").fetchone()[0] >= profile["max_positions"]:
+                    reject("MAX_POSITIONS")
+                    return
                 latency = limits(db, now)[3]
                 if db.execute("SELECT 1 FROM execution_events WHERE signal_id=? AND "
                               "kind IN ('INVALIDATED','EXPIRED')",(key,)).fetchone():
@@ -191,12 +207,12 @@ class PaperExecution:
                 if budget <= 0 or cash <= 0:
                     return finish("REJECTED","Batas modal atau risiko portofolio")
                 checked_entry = executable_entry(quote,now,s._replace(entry_min=lower,entry_max=upper,
-                    expires=expires),tp2,rules.tick,rules=rules,risk_budget=budget,cash=cash)
+                    expires=expires),tp2,rules.tick,rules=rules,risk_budget=budget,cash=cash,db=db,settings_now=now)
                 if checked_entry.reason != "OK":
                     reject(checked_entry.reason)
                     return
                 entry,qty,per_unit = checked_entry.price,checked_entry.quantity,checked_entry.loss_per_unit
-                desired = min(budget/per_unit,cash/(entry*(1+fee)))
+                desired = budget/per_unit if profile else min(budget/per_unit,cash/(entry*(1+fee)))
             else:
                 stop_fill = adjusted(stop,-side,slip)
                 per_unit = side*(entry-stop_fill)+fee*(entry+stop_fill)
@@ -208,6 +224,10 @@ class PaperExecution:
                 return finish("MISSED", "Modal virtual tersedia tidak cukup")
             cost = entry * qty * fee
             fill(db, key, "ENTRY", now, entry, qty, cost, 0, -cost)
+            if rules and profile:
+                db.execute("INSERT INTO paper_margin VALUES (?,?,?,?,?)",
+                           (key,checked_entry.leverage,str(checked_entry.margin),str(checked_entry.notional),
+                            str(checked_entry.liq_price) if checked_entry.liq_price is not None else None))
             db.execute("""UPDATE paper_trades SET status='OPEN',filled_at=?,entry=?,qty=?,remaining=?,
                        risk=?,mark=?,checked=?,funded=?,taker=?,slip=?,rate=? WHERE id=?""",
                        (now, str(entry), str(qty), str(qty), str(qty*per_unit),

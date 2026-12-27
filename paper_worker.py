@@ -36,7 +36,7 @@ def snapshot(symbol, rules, feed, now, cache, current=None, api=None):
 def process(db, symbol, rules, now, bars, live, book, execution):
     mode = getattr(execution,"mode",None)
     decision = evaluate(symbol,now,bars,book,rules.tick,live=live,rules=rules,
-                        venue_fee=mode.fee if mode else None)
+                        venue_fee=mode.fee if mode else None, db=None if mode else db)
     key = f"{symbol}:{monday(now)}"
     with db:
         db.execute("BEGIN IMMEDIATE")
@@ -229,7 +229,8 @@ def main():
             return
         with execution_mode.worker_lock(path), bot.database(path) as db:
             execution_mode.bind(db,mode)
-            settings_store.init_runtime(db, int(time.time()))
+            if mode.name == "paper":
+                settings_store.init_runtime(db, int(time.time()))
             stream = None
             execution = None
             if api:

@@ -10,6 +10,7 @@ from decimal import Decimal as D, InvalidOperation
 from datetime import datetime, timezone
 
 import signal_queue
+from contextlib import nullcontext
 
 SETTINGS_KEY = "paper_settings"
 SETTINGS_VERSION = 1
@@ -157,8 +158,9 @@ def validate(settings):
     if not (0 < D(out["risk_fraction"]) <= 1): raise ValueError("Invalid risk_fraction")
     if not (0 < D(out["total_risk"]) <= 1): raise ValueError("Invalid total_risk")
     if not (0 < D(out["daily_loss"]) <= 1): raise ValueError("Invalid daily_loss")
-    for k in ("maker_fee","taker_fee","slippage","funding_8h","maintenance_margin_rate"):
+    for k in ("maker_fee","taker_fee","slippage","maintenance_margin_rate"):
         if not (0 <= D(out[k]) < 1): raise ValueError(f"Invalid {k}")
+    if not -1 < D(out["funding_8h"]) < 1: raise ValueError("Invalid funding_8h")
     if D(out["maintenance_amount"]) < 0: raise ValueError("Invalid maintenance_amount")
     if D(out["depth_fraction"]) <= 0 or D(out["depth_fraction"]) > 1: raise ValueError("Invalid depth_fraction")
     if D(out["latency_seconds"]) < 0: raise ValueError("Invalid latency_seconds")
@@ -202,8 +204,9 @@ def _initial_settings(now=None, *, profile="runtime", db=None):
     return out
 
 def ensure(db, now=None, *, profile="runtime"):
-    with db:
-        db.executescript(SCHEMA)
+    with (nullcontext() if db.in_transaction else db):
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
         current = signal_queue.get(db, SETTINGS_KEY)
         if current is None:
             current = _initial_settings(now, profile=profile, db=db)
@@ -233,8 +236,9 @@ def get(db, name, default=None, now=None):
 
 def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
     now = int(now if now is not None else datetime.now(timezone.utc).timestamp())
-    with db:
-        db.executescript(SCHEMA)
+    with (nullcontext() if db.in_transaction else db):
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
         current = ensure(db, now)
         new = dict(current)
         applied = {}
@@ -249,6 +253,8 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
         new['_version'] = SETTINGS_VERSION
         # capital epoch tracking (no history reset)
         if str(new['capital']) != str(current.get('capital')):
+            if db.execute("SELECT 1 FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL') LIMIT 1").fetchone():
+                raise ValueError("Tutup semua posisi PAPER sebelum mengubah modal")
             new['_capital_epoch'] = now
             new['_capital_origin'] = 'owner'
         for k in DEFAULTS:
@@ -261,7 +267,7 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
         return new, applied
 
 def reset_defaults(db, *, actor="owner", reason="telegram:/setting reset", now=None):
-    base = dict(DEFAULTS)
+    base = {k:DEFAULTS[k] for k in DEFAULTS if not k.startswith("atr_")}
     return update(db, base, actor=actor, reason=reason, now=now)
 
 def legacy_settings():
@@ -299,7 +305,7 @@ def paper_settings(db=None, now=None):
     s = _stored(db)
     if s is None:
         return legacy_settings()
-    s = ensure(db, now)  # merge/validate existing row
+    s = validate(s)
     return (D(s['capital']), D(s['risk_fraction']), D(s['maker_fee']), D(s['taker_fee']), D(s['slippage']), D(s['funding_8h']))
 
 def paper_limits(db=None, now=None):
@@ -308,7 +314,7 @@ def paper_limits(db=None, now=None):
     s = _stored(db)
     if s is None:
         return legacy_limits()
-    s = ensure(db, now)
+    s = validate(s)
     return (D(s['total_risk']), D(s['daily_loss']), D(s['depth_fraction']), D(s['latency_seconds']))
 
 def entry_model(db=None, now=None):
@@ -320,7 +326,7 @@ def entry_model(db=None, now=None):
     s = _stored(db)
     if s is None:
         return entry_model(None, now)
-    s = ensure(db, now)
+    s = validate(s)
     return s['entry_model']
 
 def runtime_config(db=None, now=None):

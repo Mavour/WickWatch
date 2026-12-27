@@ -74,3 +74,46 @@ def test_settings_validation_rejects_bad_values(monkeypatch):
             assert False, bad
         except ValueError:
             pass
+
+
+def test_setting_inline_persists_across_connections(tmp_path):
+    path = tmp_path / "settings.sqlite"
+    db = bot.database(path)
+    view = bot.command_reply(db,1000,"setting")
+    assert any(button["callback_data"]=="cfg:margin" for row in view.buttons for button in row)
+    assert "limit_ioc" in bot.command_reply(db,1001,"setting","entry_model limit_ioc")
+    db.close()
+    db = bot.database(path)
+    assert settings_store.entry_model(db) == "limit_ioc"
+    assert db.execute("SELECT key FROM settings_audit").fetchone() == ("entry_model",)
+
+
+def test_cross_sizing_and_skip_with_exchange_minimum(monkeypatch):
+    from risk import executable_entry
+    from realtime import Book, Rules
+    from test_worker import sample, RULES
+    db = bot.database(":memory:")
+    _,original,decision = sample()
+    now = original.time+2
+    settings_store.init_runtime(db,now)
+    book = Book(original.bid,original.ask,now,D(100),D(100),42)
+    result = executable_entry(book,now,decision.setup,D(110),RULES.tick,rules=RULES,
+                              risk_budget=D(".15"),cash=D(15),db=db,settings_now=now)
+    assert result.reason == "OK"
+    assert 20 <= result.leverage <= 50 and result.margin <= D(".40")
+    assert result.quantity*result.loss_per_unit <= D(".15")
+    assert result.liq_price < decision.setup.stop
+    expensive = Rules(RULES.tick,RULES.step,RULES.minimum,D("20"))
+    rejected = executable_entry(book,now,decision.setup,D(110),RULES.tick,rules=expensive,
+                                risk_budget=D(".15"),cash=D(15),db=db)
+    assert rejected.reason == "LOW_DEPTH"
+
+
+def test_settings_read_does_not_commit_open_fill_transaction():
+    db = bot.database(":memory:")
+    settings_store.init_runtime(db,now=1000)
+    db.execute("BEGIN IMMEDIATE")
+    signal_queue.set_value(db,"test-reservation","filled")
+    assert settings_store.paper_settings(db)[0] == D(15)
+    db.rollback()
+    assert signal_queue.get(db,"test-reservation") is None

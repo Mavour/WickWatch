@@ -24,6 +24,7 @@ import watchlist
 from paper import PaperExecution, migrate
 import signal_queue
 import reporting
+import settings_menu
 from market_data import book_quote, closed_bar, listed_ticks
 from display import MENU, REASONS, UNHEALTHY, asset_block, range_text, status_text, telegram_alert
 from strategy import Bar, DAY, Decision, Quote, STEP, WEEK, WITA, evaluate, monday
@@ -181,6 +182,8 @@ def telegram_sender(mode="paper"):
 
     def send(message):
         options = {}
+        if isinstance(message,settings_menu.View):
+            options["reply_markup"] = json.dumps({"inline_keyboard":message.buttons})
         if message.startswith("[") and "\nhttps://www.binance.com/en/futures/" in message:
             chart = message.rsplit("\n", 1)[1]
             message = telegram_alert(message)
@@ -229,6 +232,7 @@ COMMANDS = {
     "pause": "Jeda entry paper baru",
     "resume": "Lanjutkan entry paper",
     "health": "Status feed, executor dan antrean",
+    "setting": "Pengaturan simulasi PAPER",
 }
 
 
@@ -239,6 +243,8 @@ def register_commands(token, chat):
 
 
 def command_reply(db, now, command, argument=""):
+    if command == "setting":
+        return settings_menu.show(db,now,argument)
     if command in ("paper", "stats", "trades", "trade", "positions", "risk", "pause", "resume", "health"):
         return reporting.reply(db, now, command, argument)
     if command == "ping":
@@ -282,10 +288,14 @@ def poll_status(db, token, chat, send, offset):
             actor = callback.get("from", {})
             command = callback.get("data")
             if (source.get("type") == "private" and str(source.get("id")) == chat
-                    and str(actor.get("id")) == chat and command in ("paper", "stats")):
+                    and str(actor.get("id")) == chat and isinstance(command,str)
+                    and (command in ("paper","stats") or command.startswith("cfg:"))):
                 telegram_call(token, "answerCallbackQuery", callback_query_id=callback["id"])
-                send_command_reply(db, f"status:{update['update_id']}",
-                                   command_reply(db, now, command), send)
+                key = f"status:{update['update_id']}"
+                if not db.execute("SELECT 1 FROM deliveries WHERE id=?",(key,)).fetchone():
+                    message = (settings_menu.show(db,now,command[4:],actor=chat)
+                               if command.startswith("cfg:") else command_reply(db,now,command))
+                    send_command_reply(db,key,message,send)
             continue
         if (source.get("type") == "private" and str(source.get("id")) == chat
                 and str(msg.get("from", {}).get("id")) == chat
@@ -301,6 +311,8 @@ def poll_status(db, token, chat, send, offset):
 
 
 def send_command_reply(db, key, reply, send):
+    if isinstance(reply, settings_menu.View):
+        return deliver(db,key,reply,send)
     chunks = [""]
     for line in reply.splitlines(keepends=True):
         if len(chunks[-1]) + len(line) > 3500:
@@ -738,7 +750,7 @@ def main():
     if mode:
         execution_mode.bind(db,mode)
     # Initialize persisted settings once (honors existing owner env; no history reset).
-    if isinstance(db, sqlite3.Connection):
+    if isinstance(db, sqlite3.Connection) and (not mode or mode.name == "paper"):
         import settings_store
         settings_store.init_runtime(db, int(time.time()))
     if args.once:

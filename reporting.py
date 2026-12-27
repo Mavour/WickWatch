@@ -39,6 +39,9 @@ def trade_detail(db, key):
              f"Selesai {stamp(closed)}" + (f" · {escape(reason)}" if reason else "")]
     if rejection:
         lines.append(f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}")
+    margin = db.execute("SELECT leverage,margin,liq_estimate FROM paper_margin WHERE id=?",(key,)).fetchone()
+    if margin:
+        lines.append(f"CROSS {margin[0]}× · Margin {number(margin[1])} USDT · Liq estimasi {number(margin[2])}")
     if signal_queue.get(db,"venue",["paper"])[0] != "paper":
         for role,cid,exchange,state in db.execute(
                 "SELECT role,client_id,exchange_id,status FROM venue_orders WHERE signal_id=? ORDER BY rowid",(key,)):

@@ -19,6 +19,7 @@ MENU = (
     "/met     /hype     /sol\n\n"
     "<b>Watchlist</b>\n/coins  ·  /coin BTC\n/add BTC  ·  /remove BTC\n\n"
     "<b>Paper trading</b>\n/paper  ·  /positions  ·  /stats  ·  /trades  ·  /trade ID\n"
+    "/setting  ·  Pengaturan PAPER\n"
     "/risk  ·  /pause  ·  /resume  ·  /health\n\n"
     "<b>Kontrol bot</b>\n"
     "/ping  ·  Cek respons Telegram\n"

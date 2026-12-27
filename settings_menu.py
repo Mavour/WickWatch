@@ -1,0 +1,60 @@
+"""Owner-only settings views. The Telegram router enforces the owner ID."""
+
+from html import escape
+import settings_store as store
+import signal_queue
+
+
+GROUPS = {
+    "risk": ("Modal dan risiko",("capital","risk_fraction","total_risk","daily_loss")),
+    "margin": ("CROSS dan leverage",("margin_mode","max_margin_per_trade","min_leverage",
+               "max_leverage","max_positions","liquidation_buffer","maintenance_margin_rate","maintenance_amount")),
+    "cost": ("Eksekusi dan biaya",("entry_model","maker_fee","taker_fee","slippage",
+             "funding_8h","depth_fraction","latency_seconds")),
+}
+
+
+class View(str):
+    def __new__(cls, text, buttons):
+        result = super().__new__(cls, text)
+        result.buttons = [[{"text":label,"callback_data":data} for label,data in row] for row in buttons]
+        return result
+
+
+def show(db, now, argument="", *, actor="owner"):
+    if signal_queue.get(db,"venue",["paper"])[0] != "paper":
+        return "Menu ini mengatur PAPER. Konfigurasi venue ada di environment."
+    values = store.load(db,now)
+    parts = argument.split(maxsplit=1)
+    key = parts[0] if parts else ""
+    back = [("‹ Pengaturan","cfg:home")]
+    if key in ("","home"):
+        return View("<b>PAPER · Pengaturan</b>\nPilih pengaturan risiko atau eksekusi.",
+                    [[(name,f"cfg:{group}")] for group,(name,_) in GROUPS.items()]
+                    + [[("Profil $15","cfg:profile")]])
+    if key == "profile":
+        return View("Terapkan profil PAPER $15, CROSS 20×–50×, margin maks $0,40, "
+                    "risiko total 1% dan batas rugi harian 2%?",[[("Terapkan","cfg:apply15")],back])
+    if key == "apply15":
+        try:
+            store.reset_defaults(db,actor=actor,now=now)
+        except ValueError as exc:
+            return f"Perubahan ditolak · {escape(str(exc))}"
+        return View("Profil PAPER $15 tersimpan.",[back])
+    if key in GROUPS:
+        name, keys = GROUPS[key]
+        body = "\n".join(f"{k} · <code>{escape(str(values[k]))}</code>" for k in keys)
+        return View(f"<b>{name}</b>\n{body}", [[(k,f"cfg:{k}")] for k in keys]+[back])
+    if key not in store.DEFAULTS:
+        return "Pengaturan tidak dikenal. Ketik /setting."
+    if len(parts) == 2:
+        try:
+            values,_ = store.update(db,{key:parts[1]},actor=actor,now=now)
+        except ValueError as exc:
+            return f"Perubahan ditolak · {escape(str(exc))}"
+    body = (f"<b>{key}</b> · <code>{escape(str(values[key]))}</code>\n"
+            f"Ubah dengan <code>/setting {key} NILAI</code>")
+    choices = store.ENUM_FIELDS.get(key)
+    if choices:
+        return View(body, [[(v,f"cfg:{key} {v}") for v in sorted(choices)],back])
+    return View(body,[back])
