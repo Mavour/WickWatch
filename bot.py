@@ -357,7 +357,8 @@ def database(path):
           symbol TEXT, evaluated_at INTEGER, code TEXT, last_price TEXT);
     """ + tracking.SCHEMA + watchlist.SCHEMA + signal_queue.SCHEMA)
     import settings_store
-    db.executescript(settings_store.SCHEMA)
+    import atr_guard
+    db.executescript(settings_store.SCHEMA + atr_guard.SCHEMA)
     watchlist.seed(db)
     migrate(db)
     return db

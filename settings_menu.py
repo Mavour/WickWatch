@@ -1,6 +1,7 @@
 """Owner-only settings views. The Telegram router enforces the owner ID."""
 
 from html import escape
+import json
 import settings_store as store
 import signal_queue
 
@@ -11,6 +12,7 @@ GROUPS = {
                "max_leverage","max_positions","liquidation_buffer","maintenance_margin_rate","maintenance_amount")),
     "cost": ("Eksekusi dan biaya",("entry_model","maker_fee","taker_fee","slippage",
              "funding_8h","depth_fraction","latency_seconds")),
+    "atr": ("ATR volatility guard",("atr_mode","atr_period","atr_timeframe","atr_threshold")),
 }
 
 
@@ -44,6 +46,13 @@ def show(db, now, argument="", *, actor="owner"):
     if key in GROUPS:
         name, keys = GROUPS[key]
         body = "\n".join(f"{k} · <code>{escape(str(values[k]))}</code>" for k in keys)
+        if key == "atr":
+            policy = f"{values['atr_mode']}:{values['atr_timeframe']}:{values['atr_period']}:{values['atr_threshold']}"
+            rows = db.execute("SELECT snapshot,filtered FROM atr_audit WHERE policy=?",(policy,)).fetchall()
+            reasons = [json.loads(raw)["reason"] for raw,_ in rows]
+            body += (f"\nSnapshot {len(rows)} · SL sempit {reasons.count('SL_NARROW')}"
+                     f" · Tertahan filter {sum(filtered for _,filtered in rows)}"
+                     f" · Data belum valid {sum(r not in ('OK','SL_NARROW') for r in reasons)}")
         return View(f"<b>{name}</b>\n{body}", [[(k,f"cfg:{k}")] for k in keys]+[back])
     if key not in store.DEFAULTS:
         return "Pengaturan tidak dikenal. Ketik /setting."
@@ -55,6 +64,11 @@ def show(db, now, argument="", *, actor="owner"):
     body = (f"<b>{key}</b> · <code>{escape(str(values[key]))}</code>\n"
             f"Ubah dengan <code>/setting {key} NILAI</code>")
     choices = store.ENUM_FIELDS.get(key)
+    if key == "atr_threshold":
+        choices = [".5",".75","1","1.5"]
+    if key == "atr_period":
+        choices = ["7","14","21","28"]
     if choices:
         return View(body, [[(v,f"cfg:{key} {v}") for v in sorted(choices)],back])
-    return View(body,[back])
+    default = store.DEFAULTS[key]
+    return View(body, [[(f"Default {default}",f"cfg:{key} {default}")],back])

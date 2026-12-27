@@ -52,6 +52,10 @@ DEFAULTS = {
     "liquidation_buffer": "0.02",
     "maintenance_margin_rate": "0.005",
     "maintenance_amount": "0",
+    "atr_mode": "SHADOW",
+    "atr_period": "14",
+    "atr_timeframe": "15m",
+    "atr_threshold": "1",
 }
 
 ENV_MAP = {
@@ -73,17 +77,23 @@ ENV_MAP = {
     "liquidation_buffer": "PAPER_LIQUIDATION_BUFFER",
     "maintenance_margin_rate": "PAPER_MAINTENANCE_MARGIN_RATE",
     "maintenance_amount": "PAPER_MAINTENANCE_AMOUNT",
+    "atr_mode": "PAPER_ATR_MODE",
+    "atr_period": "PAPER_ATR_PERIOD",
+    "atr_timeframe": "PAPER_ATR_TIMEFRAME",
+    "atr_threshold": "PAPER_ATR_THRESHOLD",
 }
 
 DECIMAL_FIELDS = {
     "capital","max_margin_per_trade","risk_fraction","total_risk","daily_loss",
     "maker_fee","taker_fee","slippage","funding_8h","depth_fraction","latency_seconds",
-    "liquidation_buffer","maintenance_margin_rate","maintenance_amount",
+    "liquidation_buffer","maintenance_margin_rate","maintenance_amount","atr_threshold",
 }
-INT_FIELDS = {"min_leverage","max_leverage","max_positions"}
+INT_FIELDS = {"min_leverage","max_leverage","max_positions","atr_period"}
 ENUM_FIELDS = {
     "margin_mode": {"CROSS"},
     "entry_model": {"market","limit_ioc"},
+    "atr_mode": {"OFF","SHADOW","PAPER_FILTER"},
+    "atr_timeframe": {"15m","4h"},
 }
 
 SCHEMA = """
@@ -143,6 +153,8 @@ def _coerce(name, raw):
             v = v.upper()
         if name == "entry_model":
             v = v.lower()
+        if name == "atr_mode":
+            v = v.upper()
         if v not in ENUM_FIELDS[name]:
             raise ValueError(f"Invalid {name}")
         return v
@@ -170,6 +182,9 @@ def validate(settings):
         raise ValueError("Invalid leverage range")
     if int(out["max_leverage"]) > 125: raise ValueError("Invalid max_leverage")
     if int(out["max_positions"]) < 1 or int(out["max_positions"]) > 20: raise ValueError("Invalid max_positions")
+    if not 2 <= out["atr_period"] <= 28: raise ValueError("Invalid atr_period (2–28)")
+    if D(out["atr_threshold"]) not in (D(".5"),D(".75"),D(1),D("1.5")):
+        raise ValueError("Invalid atr_threshold")
     if D(out["risk_fraction"]) > D(out["total_risk"]):
         raise ValueError("risk_fraction exceeds total_risk")
     return out

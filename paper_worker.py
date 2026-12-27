@@ -16,6 +16,7 @@ from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
 import signal_queue
 import settings_store
+import atr_guard
 from strategy import STEP, Decision, evaluate, monday
 
 
@@ -48,13 +49,13 @@ def process(db, symbol, rules, now, bars, live, book, execution):
                                          (symbol,decision.setup.confirmed)).fetchone():
             decision = Decision("PRE_ENTRY_SL",decision.levels,setup=decision.setup)
         if candidate:
-            promote(db,key,symbol,now,book,rules,decision,candidate,mode)
+            promote(db,key,symbol,now,book,rules,decision,candidate,mode,bars)
         signal_queue.validation_event(db,symbol,now,decision,bot.INVALID_ENTRY)
     signal_queue.consume(db,now)
     return execution.advance(db,symbol,now,decision,bars,book,live,rules)
 
 
-def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None):
+def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=()):
     reclaim,retest,expires = candidate
     setup = decision.setup
     if now > expires or (setup and setup.confirmed != reclaim) or decision.code in bot.INVALID_ENTRY:
@@ -68,7 +69,8 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None):
         if retest <= mode.activated:
             signal_queue.reject(db,key,now,"RETEST_BEFORE_ACTIVATION",book)
         else:
-            signal_queue.publish(db,key,symbol,now,decision,venue_fee=mode.fee)
+            _,note = atr_guard.observe(db,key,now,bars,setup,paper=False)
+            signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note),venue_fee=mode.fee)
         db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
     budget,cash = entry_budget(db, now)
@@ -77,8 +79,19 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None):
     if check.reason != "OK":
         signal_queue.reject(db,key,now,check.reason,book)
         return
-    signal_queue.publish(db,key,symbol,now,decision)
+    filtered,note = atr_guard.observe(db,key,now,bars,setup,paper=True)
+    if filtered:
+        signal_queue.reject(db,key,now,"ATR_FILTERED",book)
+    else:
+        signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note))
     db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
+
+
+def add_atr_note(decision,note):
+    if not note:
+        return decision
+    message,chart = decision.message.rsplit("\n",1)
+    return decision._replace(message=f"{message}\n{note}\n{chart}")
 
 
 def flush_notices(db, send, mode="paper"):

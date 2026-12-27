@@ -42,6 +42,14 @@ def trade_detail(db, key):
     margin = db.execute("SELECT leverage,margin,liq_estimate FROM paper_margin WHERE id=?",(key,)).fetchone()
     if margin:
         lines.append(f"CROSS {margin[0]}× · Margin {number(margin[1])} USDT · Liq estimasi {number(margin[2])}")
+    atr = db.execute("SELECT policy,snapshot FROM atr_audit WHERE signal_id=? "
+                     "ORDER BY stamp DESC,rowid DESC LIMIT 1",(key,)).fetchone()
+    if atr:
+        import json
+        info = json.loads(atr[1])
+        value = info.get(info["timeframe"])
+        suffix = f" · SL {D(value['sl_atr']):.2f} ATR" if value else ""
+        lines.append(f"ATR {escape(atr[0])} · {escape(info['reason'])}{suffix}")
     if signal_queue.get(db,"venue",["paper"])[0] != "paper":
         for role,cid,exchange,state in db.execute(
                 "SELECT role,client_id,exchange_id,status FROM venue_orders WHERE signal_id=? ORDER BY rowid",(key,)):

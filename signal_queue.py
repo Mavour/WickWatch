@@ -71,7 +71,7 @@ class SignalPublisher:
         target = decision.levels.high if s.side == 1 else decision.levels.low
         reward, risk = s.side*(target-s.quote), s.side*(s.quote-s.stop)
         gross = reward/risk
-        net = (net_rr(s.quote,s.stop,target,s.side) if venue_fee is None else
+        net = (net_rr(s.quote,s.stop,target,s.side,db=db,now=now) if venue_fee is None else
                (reward-venue_fee*(s.quote+target))/(risk+venue_fee*(s.quote+s.stop)))
         event = dict(signal_id=key, strategy_version=VERSION, symbol=symbol, direction=decision.code,
                      signal_timestamp=evaluated_at if evaluated_at is not None else now,
