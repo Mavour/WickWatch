@@ -22,10 +22,10 @@ def epoch(date):
     return int(datetime.fromisoformat(date).replace(tzinfo=timezone.utc).timestamp())
 
 
-def archive_day(symbol, start):
+def archive_day(symbol, start, interval="15m"):
     date = datetime.fromtimestamp(start, timezone.utc).strftime("%Y-%m-%d")
-    name = f"{symbol}-15m-{date}"
-    url = f"https://data.binance.vision/data/futures/um/daily/klines/{symbol}/15m/{name}.zip"
+    name = f"{symbol}-{interval}-{date}"
+    url = f"https://data.binance.vision/data/futures/um/daily/klines/{symbol}/{interval}/{name}.zip"
     with urlopen(url, timeout=15) as response, ZipFile(BytesIO(response.read())) as archive:
         with archive.open(name + ".csv") as stream:
             return [Bar(int(row[6])//1000+1, *map(D, row[2:5]))
