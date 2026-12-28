@@ -17,6 +17,7 @@ from realtime import PublicFeed, contracts, parse_book
 import signal_queue
 import settings_store
 import atr_guard
+import context_log
 from strategy import STEP, Decision, evaluate, monday
 
 
@@ -70,6 +71,7 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=()):
             signal_queue.reject(db,key,now,"RETEST_BEFORE_ACTIVATION",book)
         else:
             _,note = atr_guard.observe(db,key,now,bars,setup,paper=False)
+            note += context_log.observe(db,key,symbol,now,bars,book,decision,venue=True)
             signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note),venue_fee=mode.fee)
         db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
@@ -80,6 +82,7 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=()):
         signal_queue.reject(db,key,now,check.reason,book)
         return
     filtered,note = atr_guard.observe(db,key,now,bars,setup,paper=True)
+    note += context_log.observe(db,key,symbol,now,bars,book,decision)
     if filtered:
         signal_queue.reject(db,key,now,"ATR_FILTERED",book)
     else:
@@ -255,6 +258,8 @@ def main():
                 except BinanceError as exc:
                     execution.block(db,"startup",int(time.time()),exc.code)
                 threading.Thread(target=stream.run,daemon=True).start()
+            threading.Thread(target=context_log.collect,args=(path,feed.stop,bot.market,mode.name),
+                             daemon=True).start()
             threading.Thread(target=notify_loop,args=(path,bot.telegram_sender(mode.name),feed.stop,mode.name),
                              daemon=True).start()
             try:

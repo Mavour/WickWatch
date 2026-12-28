@@ -7,6 +7,10 @@ import signal_queue
 
 
 GROUPS = {
+    "session": ("Session Context",("session_mode",*store.WINDOW_FIELDS)),
+    "reaction": ("Reaction Quality",("reaction_mode",)),
+    "strength": ("Relative Strength",("strength_mode",)),
+    "news": ("News Risk",("news_mode",)),
     "risk": ("Modal dan risiko",("capital","risk_fraction","total_risk","daily_loss")),
     "margin": ("CROSS dan leverage",("margin_mode","max_margin_per_trade","min_leverage",
                "max_leverage","max_positions","liquidation_buffer","maintenance_margin_rate","maintenance_amount")),

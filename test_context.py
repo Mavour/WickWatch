@@ -59,3 +59,32 @@ def test_news_asof_and_unknown_book():
     assert not risk_context(bars,None,t-120,14,[event])["events"]
     info = risk_context(bars,None,t,14,[event])
     assert info["spread_bps"] is None and info["events"][0]["kind"]=="NYSE_EARLY_CLOSE"
+
+
+def test_menu_and_shadow_payload(tmp_path):
+    import bot, settings_store, paper_worker
+    from test_worker import RULES
+    from dataclasses import replace
+    bars,book,d = sample()
+    now = book.time+2
+    book = replace(book,time=now)
+    payloads = []
+    for mode in ("OFF","SHADOW"):
+        path = tmp_path/(mode+".sqlite")
+        db = bot.database(path)
+        settings_store.init_runtime(db,now)
+        settings_store.update(db,{"capital":"100","max_margin_per_trade":"4",
+                                   **dict.fromkeys(settings_store.CONTEXT_MODES,mode)},now=now)
+        assert "ditolak" in bot.command_reply(db,now,"setting","asia_window UTC,10:01,12:00")
+        bot.command_reply(db,now,"setting","asia_window UTC,10:00,12:00")
+        db.close()
+        db = bot.database(path)
+        assert settings_store.load(db)["asia_window"]=="UTC,10:00,12:00"
+        s = d.setup
+        with db:
+            paper_worker.promote(db,"same","METUSDT",now,book,RULES,d,(s.confirmed,s.retest,s.expires),bars=bars)
+        payloads.append(db.execute("SELECT payload FROM execution_events").fetchone()[0])
+        assert bool(db.execute("SELECT 1 FROM crt_audit").fetchone())==(mode=="SHADOW")
+        assert ("RS vs BTC" in db.execute("SELECT note FROM execution_notices").fetchone()[0])==(mode=="SHADOW")
+        db.close()
+    assert payloads[0]==payloads[1]

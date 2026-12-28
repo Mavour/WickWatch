@@ -358,7 +358,8 @@ def database(path):
     """ + tracking.SCHEMA + watchlist.SCHEMA + signal_queue.SCHEMA)
     import settings_store
     import atr_guard
-    db.executescript(settings_store.SCHEMA + atr_guard.SCHEMA)
+    import context_log
+    db.executescript(settings_store.SCHEMA + atr_guard.SCHEMA + context_log.SCHEMA)
     watchlist.seed(db)
     migrate(db)
     return db

@@ -32,7 +32,13 @@ LEGACY = {
 }
 
 # New PAPER profile defaults (applied on first initialization when env not set).
+CONTEXT_MODES = ("session_mode","reaction_mode","strength_mode","news_mode")
+WINDOW_FIELDS = ("asia_window","london_window","new_york_window")
 DEFAULTS = {
+    **dict.fromkeys(CONTEXT_MODES,"SHADOW"),
+    "asia_window":"Asia/Tokyo,09:00,17:00",
+    "london_window":"Europe/London,08:00,16:30",
+    "new_york_window":"America/New_York,09:30,16:00",
     "capital": "15",
     "margin_mode": "CROSS",
     "max_margin_per_trade": "0.40",
@@ -90,6 +96,7 @@ DECIMAL_FIELDS = {
 }
 INT_FIELDS = {"min_leverage","max_leverage","max_positions","atr_period"}
 ENUM_FIELDS = {
+    **dict.fromkeys(CONTEXT_MODES,{"OFF","SHADOW"}),
     "margin_mode": {"CROSS"},
     "entry_model": {"market","limit_ioc"},
     "atr_mode": {"OFF","SHADOW","PAPER_FILTER"},
@@ -142,6 +149,8 @@ def _canon_decimal(raw, name):
     return s
 
 def _coerce(name, raw):
+    if name in WINDOW_FIELDS:
+        return str(raw)
     if name in INT_FIELDS:
         v = _dec(raw, name)
         if v != v.to_integral_value():
@@ -153,7 +162,7 @@ def _coerce(name, raw):
             v = v.upper()
         if name == "entry_model":
             v = v.lower()
-        if name == "atr_mode":
+        if name == "atr_mode" or name in CONTEXT_MODES:
             v = v.upper()
         if v not in ENUM_FIELDS[name]:
             raise ValueError(f"Invalid {name}")
@@ -260,6 +269,12 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
         for k, v in (changes or {}).items():
             if k not in DEFAULTS:
                 raise ValueError(f"Unknown setting: {k}")
+            if k in WINDOW_FIELDS:
+                from crt_context import window
+                try:
+                    next(window(str(v),now))
+                except (LookupError,ValueError,OSError):
+                    raise ValueError("Gunakan Zona/IANA,HH:MM,HH:MM dengan batas 15 menit") from None
             new[k] = v
         new = validate(new)
         for k,v in current.items():
@@ -282,7 +297,7 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
         return new, applied
 
 def reset_defaults(db, *, actor="owner", reason="telegram:/setting reset", now=None):
-    base = {k:DEFAULTS[k] for k in DEFAULTS if not k.startswith("atr_")}
+    base = {k:DEFAULTS[k] for k in DEFAULTS if not k.startswith("atr_") and k not in CONTEXT_MODES + WINDOW_FIELDS}
     return update(db, base, actor=actor, reason=reason, now=now)
 
 def legacy_settings():
