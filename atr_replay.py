@@ -18,9 +18,9 @@ import signal_queue
 from strategy import DAY, STEP, WEEK, evaluate, monday
 
 
-def simulate(symbol,bars,left,right,rules,threshold=None,observations=None,*,experiment=None):
+def simulate(symbol,bars,left,right,rules,threshold=None,observations=None,*,experiment=None,execution=None):
     db = bot.database(":memory:")
-    execution = PaperExecution()
+    execution = execution or PaperExecution()
     profile = dict(settings_store.DEFAULTS)
     profile.update(atr_mode="OFF" if threshold is None else "PAPER_FILTER",
                    atr_threshold=threshold if threshold is not None else "1")
