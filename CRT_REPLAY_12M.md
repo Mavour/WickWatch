@@ -70,3 +70,5 @@ python fetch_annual.py
 python context_replay.py .venv --train 2025-12-27 --test 2026-06-29 --end 2026-12-27
 python -m pytest -q
 ~~~
+
+Lihat [audit seluruh loss, exit UNVERIFIED dan eksperimen perbaikan](CRT_LOSS_AUDIT.md).
