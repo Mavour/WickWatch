@@ -56,7 +56,6 @@ def collect(path,stop,market,mode):
 
 def calendar():
     try:
-        from datetime import datetime
         from urllib.parse import urlparse
         sources = {"NFP":"www.bls.gov","CPI":"www.bls.gov","PCE":"bea.gov",
                    "FOMC":"www.federalreserve.gov","NYSE_HOLIDAY":"ir.theice.com",
@@ -70,8 +69,8 @@ def calendar():
             url = urlparse(source)
             if (kind in sources and url.scheme=="https" and url.hostname==sources[kind]
                     and utc.endswith("Z") and known.endswith("Z")):
-                datetime.fromisoformat(utc)
-                datetime.fromisoformat(known)
+                ctx.calendar_utc(utc)
+                ctx.calendar_utc(known)
                 valid.append(row)
         return valid
     except (OSError,ValueError,TypeError):

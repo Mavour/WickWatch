@@ -162,3 +162,15 @@ def test_replay_parity_and_membership():
     exp = Experiment("baseline",{},[(t+180,["METUSDT"])])
     result,_,_ = simulate("METUSDT",bars,t,t+180,RULES,observations=observations,experiment=exp)
     assert result["setups"]==0
+
+
+def test_bundled_calendar_loads_and_preserves_asof():
+    import context_log
+    from crt_context import calendar_utc, risk_context
+
+    row = next(row for row in context_log.calendar() if row[0] == "FOMC")
+    event_at = int(calendar_utc(row[1]).timestamp())
+    bars, _, _ = sample()
+    assert calendar_utc(row[1]).isoformat() == row[1][:-1] + "+00:00"
+    assert not risk_context(bars, None, event_at-3601, 14, [row])["events"]
+    assert risk_context(bars, None, event_at, 14, [row])["events"][0]["kind"] == "FOMC"

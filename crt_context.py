@@ -158,6 +158,12 @@ def strength(prices, members, symbol, now, side):
     return result
 
 
+def calendar_utc(value):
+    if not value.endswith("Z"):
+        raise ValueError("Calendar timestamps must end in Z")
+    return datetime.fromisoformat(value[:-1]+"+00:00")
+
+
 def risk_context(bars,book,now,period,calendar):
     values = wilder(bars,period)
     recent = [v/b.close for v,b in zip(values[-51:-1],bars[-51:-1])]
@@ -181,9 +187,9 @@ def risk_context(bars,book,now,period,calendar):
     for kind,utc,known,source in calendar:
         if not utc.endswith("Z") or not known.endswith("Z"):
             continue
-        if datetime.fromisoformat(known).timestamp()>now:
+        if calendar_utc(known).timestamp()>now:
             continue
-        moment = datetime.fromisoformat(utc)
+        moment = calendar_utc(utc)
         if kind.startswith("NYSE"):
             ny = ZoneInfo("America/New_York")
             match = moment.astimezone(ny).date()==datetime.fromtimestamp(now,ny).date()
