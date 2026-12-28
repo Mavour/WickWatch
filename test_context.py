@@ -39,3 +39,23 @@ def test_reaction_closed_groups():
     assert info["engulf_30m"] and info["relative_volume"]==1
     assert info["reclaim_depth"]==3 and info["wick_body"] is not None
     assert reaction(bars[:-1],d.setup,d.levels,14)["engulf_30m"]
+
+
+def test_strength_exact_closes_membership_and_missing():
+    from crt_context import strength, BTC, DAY
+    t = 40*DAY
+    prices = {s:{t:D(n),t-7*DAY:D(100),t+STEP:D(500)} for s,n in [(BTC,104),("X",109),("Y",110)]}
+    r = strength(prices,["X",BTC],"X",t+5,1)
+    assert r["7"]["pp"]==5 and r["7"]["percentile"]==100 and "30" not in r
+    assert not strength(prices,["X","Y"],"X",t,-1)["7"]["supports"]
+    assert not strength(prices,["X"],"X",t+2*STEP,1)
+
+
+def test_news_asof_and_unknown_book():
+    from crt_context import risk_context
+    bars,_,_ = sample()
+    t = stamp("2026-11-27")
+    event = ["NYSE_EARLY_CLOSE","2026-11-27T18:00:00Z","2026-11-27T17:59:00Z","https://www.nyse.com/"]
+    assert not risk_context(bars,None,t-120,14,[event])["events"]
+    info = risk_context(bars,None,t,14,[event])
+    assert info["spread_bps"] is None and info["events"][0]["kind"]=="NYSE_EARLY_CLOSE"

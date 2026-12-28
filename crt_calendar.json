@@ -1,0 +1,10 @@
+[
+ ["NYSE_HOLIDAY","2026-11-26T05:00:00Z","2024-01-01T00:00:00Z","https://ir.theice.com/press/news-details/2023/NYSE-Group-Announces-2024-2025-and-2026-Holiday-and-Early-Closings-Calendar/default.aspx"],
+ ["NYSE_EARLY_CLOSE","2026-11-27T18:00:00Z","2024-01-01T00:00:00Z","https://ir.theice.com/press/news-details/2023/NYSE-Group-Announces-2024-2025-and-2026-Holiday-and-Early-Closings-Calendar/default.aspx"],
+ ["NYSE_EARLY_CLOSE","2026-12-24T18:00:00Z","2024-01-01T00:00:00Z","https://ir.theice.com/press/news-details/2023/NYSE-Group-Announces-2024-2025-and-2026-Holiday-and-Early-Closings-Calendar/default.aspx"],
+ ["NYSE_HOLIDAY","2026-12-25T05:00:00Z","2024-01-01T00:00:00Z","https://ir.theice.com/press/news-details/2023/NYSE-Group-Announces-2024-2025-and-2026-Holiday-and-Early-Closings-Calendar/default.aspx"],
+ ["FOMC","2026-12-09T19:00:00Z","2025-06-25T00:00:00Z","https://www.federalreserve.gov/newsevents/2026-december.htm"],
+ ["CPI","2026-12-10T13:30:00Z","2026-12-08T05:00:00Z","https://www.bls.gov/schedule/2026/12_sched.htm"],
+ ["NFP","2026-12-04T13:30:00Z","2026-12-04T13:30:00Z","https://www.bls.gov/news.release/archives/empsit_12042026.htm"],
+ ["PCE","2027-01-28T13:30:00Z","2026-12-24T00:00:00Z","https://bea.gov/news/2026/personal-income-and-outlays-november-2026"]
+]

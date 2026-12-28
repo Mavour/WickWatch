@@ -125,3 +125,64 @@ def reaction(bars, setup, levels, period):
                 displacement_atr=side*(c.close-c.open)/atr[-1] if atr and atr[-1] and body is not None else None,
                 close_location=(c.close-c.low)/(c.high-c.low) if c.high>c.low else None,
                 relative_volume=relative_volume(four),breakouts=breaks)
+
+BTC = "BTCUSDT"
+
+
+def strength(prices, members, symbol, now, side):
+    end = now//STEP*STEP
+    result = {}
+    for days in (7,30):
+        returns = {}
+        for name in set(members)|{BTC}:
+            data = prices.get(name,{})
+            first,last = data.get(end-days*DAY),data.get(end)
+            if first and last and first>0 and last>0:
+                returns[name] = 100*(last/first-1)
+        if BTC not in returns or symbol not in returns:
+            continue
+        value = returns[symbol]-returns[BTC]
+        peers = [returns[s] for s in members if s in returns and s!=symbol]
+        rank = sum((1 if x<returns[symbol] else D(".5") if x==returns[symbol] else 0)
+                   for x in peers)
+        result[str(days)] = dict(pp=value,percentile=D(100)*rank/len(peers) if peers else None,
+            n=len(peers)+1,performance="OUT" if value>0 else "UNDER" if value<0 else "FLAT",
+            supports=side*value>0)
+    return result
+
+
+def risk_context(bars,book,now,period,calendar):
+    from statistics import median
+    from datetime import timezone
+    values = wilder(bars,period)
+    recent = [v/b.close for v,b in zip(values[-51:-1],bars[-51:-1])]
+    ratio = values[-1]/bars[-1].close/median(recent) if recent and median(recent) else None
+    rv = relative_volume(bars)
+    spread = depth = None
+    if book and 0<=now-book.time<=3 and 0<book.bid<=book.ask:
+        spread = 20000*(book.ask-book.bid)/(book.bid+book.ask)
+        if hasattr(book,"bid_qty"):
+            depth = [book.bid*book.bid_qty,book.ask*book.ask_qty]
+    warnings = []
+    if ratio is not None and ratio>=D("1.5"):
+        warnings.append("HIGH_ATR")
+    if rv is not None and rv<D(".5"):
+        warnings.append("LOW_VOLUME")
+    if spread is not None and spread>=10:
+        warnings.append("WIDE_SPREAD")
+    if depth and min(depth)<1000:
+        warnings.append("THIN_BBO")
+    events = []
+    for kind,utc,known,source in calendar:
+        if datetime.fromisoformat(known).timestamp()>now:
+            continue
+        moment = datetime.fromisoformat(utc)
+        if kind.startswith("NYSE"):
+            ny = ZoneInfo("America/New_York")
+            match = moment.astimezone(ny).date()==datetime.fromtimestamp(now,ny).date()
+        else:
+            match = abs(moment.timestamp()-now)<=3600
+        if match:
+            events.append(dict(kind=kind,utc=moment.astimezone(timezone.utc).isoformat(),source=source))
+    return dict(atr=values[-1] if values else None,relative_atr=ratio,relative_volume=rv,
+                spread_bps=spread,bbo_usdt=depth,warnings=warnings,events=events or None)
