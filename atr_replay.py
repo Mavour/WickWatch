@@ -57,7 +57,13 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None,*,exp
             index += 1
         history = bars[max(0,(week-WEEK-start)//STEP):index+1]
         book = Book(bar.close-rules.tick,bar.close+rules.tick,now,D(10**6),D(10**6),seq)
-        decision = evaluate(symbol,now,history,book,rules.tick,rules=rules,db=db,live=intrabar)
+        cache = experiment.decisions if experiment else None
+        if cache is not None and now in cache:
+            decision = cache[now]
+        else:
+            decision = evaluate(symbol,now,history,book,rules.tick,rules=rules,db=db,live=intrabar)
+            if cache is not None:
+                cache[now] = decision
         if experiment and decision.setup:
             if decision.code=="PRE_ENTRY_SL":
                 veto.add(decision.setup.confirmed)
@@ -119,6 +125,9 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None,*,exp
                   max_closed_drawdown=f"{drawdown:.4f}")
     filtered = {key for key, in db.execute("SELECT signal_id FROM atr_audit WHERE filtered=1")}
     if experiment:
+        closes = dict(db.execute("SELECT id,closed_at FROM paper_trades"))
+        experiment.outcomes = [dict(id=key,closed_at=closes[key],pnl=str(pnl),risk=str(risk),reason=reason)
+                               for key,pnl,risk,reason in outcomes]
         experiment.journal = {table:db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
                               for table in ("paper_signals","paper_trades","paper_fills","paper_margin")}
         experiment.journal["events"] = db.execute("SELECT event_id,payload FROM execution_events ORDER BY rowid").fetchall()

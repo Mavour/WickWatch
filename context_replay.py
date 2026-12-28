@@ -1,6 +1,7 @@
-"""Offline, chronological CRT ablations using daily Binance USD-M ZIPs."""
+"""Offline, chronological CRT ablations using monthly or daily Binance USD-M ZIPs."""
 import argparse
 import csv
+from calendar import monthrange
 from collections import Counter
 from statistics import median
 from concurrent.futures import ProcessPoolExecutor
@@ -8,6 +9,7 @@ from datetime import datetime, timezone
 from decimal import Decimal as D
 from io import TextIOWrapper
 import json
+import sys
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -26,13 +28,23 @@ POLICIES = ("baseline","shadow","atr","session","reaction","strength","session+r
 def read(folder,symbol,start,end,interval):
     step = STEP if interval=="15m" else 60
     bars = []
-    for day in range(start,end,DAY):
+    day = start
+    while day<end:
         date = datetime.fromtimestamp(day,timezone.utc).date()
-        name = f"{symbol}-{interval}-{date}"
+        prefix = f"{symbol}-{interval}"
+        month = f"{prefix}-{date:%Y-%m}"
+        if (folder/(month+".zip")).exists():
+            name = month
+            day += (monthrange(date.year,date.month)[1]-date.day+1)*DAY
+        else:
+            name = f"{prefix}-{date}"
+            day += DAY
         with ZipFile(folder/(name+".zip")) as z, z.open(name+".csv") as stream:
             for row in csv.reader(TextIOWrapper(stream)):
                 if row[0].isdigit():
                     t = int(row[6])//1000+1
+                    if not start<t<=end:
+                        continue
                     if t!=start+(len(bars)+1)*step or int(row[0])!=(t-step)*1000:
                         raise ValueError(f"Gap in {name} at {t}")
                     bars.append(Bar(t,*map(D,row[2:5]),D(row[1]),D(row[5])))
@@ -48,6 +60,7 @@ def members_at(history,now):
 class Experiment:
     def __init__(self,policy,quotes,history):
         self.policy,self.quotes,self.history = policy,quotes,history
+        self.decisions = None
         self.data = None
         self.regimes = {}
         self.blocked = set()
@@ -93,11 +106,17 @@ def run(args):
         prices[name] = {b.end:b.close for b in series}
         if name==symbol:
             bars = series
-    observations = read(folder,symbol,train,end,"1m")
+
     tick = D(10)**min(b.close.normalize().as_tuple().exponent for b in bars if b.end<=train)
     rules = Rules(tick,D(".01"),D(".01"),D(5))
     rows = []
     for period,left,right in (("calibration",train,test),("oos",test,end)):
+        observations = read(folder,symbol,left,right,"1m")
+        if left!=train:
+            # Preserve the close at the split available to the original continuous feed.
+            observations.insert(0,last_observation)
+        last_observation = observations[-1]
+        decisions = {}
         values = atr_guard.wilder(bars,14)
         relative = [v/b.close for v,b in zip(values,bars[14:])]
         coverage = Counter()
@@ -106,7 +125,11 @@ def run(args):
                 r = relative[i]/median(relative[i-50:i])
                 coverage["high" if r>=D("1.5") else "low" if r<D(".75") else "normal"] += 1
         for policy in POLICIES:
+            print(symbol,period,policy,file=sys.stderr,flush=True)
             exp = Experiment(policy,prices,history)
+            # Only reuse the price-based CRT evaluation for offline ablations.
+            # Baseline and SHADOW run independently. Sizing/execution always run afresh.
+            exp.decisions = None if policy=="baseline" else decisions
             metrics,wins,_ = simulate(symbol,bars,left,right,rules,observations=observations,experiment=exp)
             if policy=="baseline":
                 reference,winners = exp.journal,wins
@@ -117,7 +140,9 @@ def run(args):
             rows.append(dict(symbol=symbol,period=period,policy=policy,**metrics,
                              missed_winners=len(winners-filled),
                              bars_by_atr=coverage if policy=="shadow" else None,
-                             regimes=exp.regimes if policy=="shadow" else None))
+                             regimes=exp.regimes if policy=="shadow" else None,
+                             trades=exp.outcomes,tick=str(tick)))
+        del observations,decisions
     return rows
 
 
