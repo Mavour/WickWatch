@@ -24,11 +24,19 @@ def listed_ticks(items):
     return result
 
 
+def optional_value(raw):
+    try:
+        value = D(raw)
+        return value if value.is_finite() and value>=0 else None
+    except (InvalidOperation,ValueError,TypeError):
+        return None
+
+
 def closed_bar(row):
     if row[0] % (STEP*1000) or row[6]+1 != row[0]+STEP*1000:
         raise ValueError("Invalid kline time")
     return Bar(row[0]//1000+STEP, *map(D,row[2:5]),
-               D(row[1]) if row[1] else None, D(row[5]) if row[5] else None)
+               optional_value(row[1]), optional_value(row[5]))
 
 
 def book_quote(book):

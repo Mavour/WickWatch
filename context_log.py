@@ -30,6 +30,8 @@ def collect(path,stop,market,mode):
                 end = int(time.time())//STEP*STEP
                 symbols = {s for s, in db.execute("SELECT symbol FROM watchlist")}
                 if config["strength_mode"]!="OFF":
+                    if end not in prices.get(ctx.BTC,{}):
+                        end = market("v1/time")["serverTime"]//1000//STEP*STEP
                     for symbol in sorted(symbols|{ctx.BTC}):
                         values = {}
                         for day in (0,7,30):
@@ -47,15 +49,32 @@ def collect(path,stop,market,mode):
                                     values[t] = bar.close
                         prices = {**prices,symbol:values}
                     prices = {s:p for s,p in prices.items() if s in symbols or s==ctx.BTC}
-            except (OSError,HTTPException,ValueError,ArithmeticError,LookupError,sqlite3.Error):
+            except (OSError,HTTPException,ValueError,ArithmeticError,LookupError,TypeError,sqlite3.Error):
                 pass
             stop.wait(15)
 
 
 def calendar():
     try:
-        return json.loads(Path(__file__).with_name("crt_calendar.json").read_text(encoding="utf8"))
-    except (OSError,ValueError):
+        from datetime import datetime
+        from urllib.parse import urlparse
+        sources = {"NFP":"www.bls.gov","CPI":"www.bls.gov","PCE":"bea.gov",
+                   "FOMC":"www.federalreserve.gov","NYSE_HOLIDAY":"ir.theice.com",
+                   "NYSE_EARLY_CLOSE":"ir.theice.com"}
+        rows = json.loads(Path(__file__).with_name("crt_calendar.json").read_text(encoding="utf8"))
+        valid = []
+        for row in rows:
+            if not isinstance(row,list) or len(row)!=4 or not all(isinstance(s,str) for s in row):
+                continue
+            kind,utc,known,source = row
+            url = urlparse(source)
+            if (kind in sources and url.scheme=="https" and url.hostname==sources[kind]
+                    and utc.endswith("Z") and known.endswith("Z")):
+                datetime.fromisoformat(utc)
+                datetime.fromisoformat(known)
+                valid.append(row)
+        return valid
+    except (OSError,ValueError,TypeError):
         return []
 
 
@@ -108,13 +127,13 @@ def note(data):
     return "\n"+escape("\n".join(lines)) if data else "\nCRT context UNKNOWN"
 
 
-def observe(db,key,symbol,now,bars,book,decision,venue=False):
+def observe(db,key,symbol,now,bars,book,decision,venue=False,*,replay=None):
     config = store.validate({} if venue else store._stored(db))
     if all(config[k]=="OFF" for k in store.CONTEXT_MODES):
         return ""
     try:
         members = [s for s, in db.execute("SELECT symbol FROM watchlist")]
-        data = snapshot(bars,now,decision,config,book,prices,members,symbol)
+        data = replay if replay is not None else snapshot(bars,now,decision,config,book,prices,members,symbol)
         db.execute("INSERT OR IGNORE INTO crt_audit VALUES (?,?,?,?)",
                    (key,decision.setup.retest,now,json.dumps(data,default=str)))
         return note(data)

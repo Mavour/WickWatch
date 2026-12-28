@@ -88,3 +88,77 @@ def test_menu_and_shadow_payload(tmp_path):
         assert ("RS vs BTC" in db.execute("SELECT note FROM execution_notices").fetchone()[0])==(mode=="SHADOW")
         db.close()
     assert payloads[0]==payloads[1]
+
+
+def test_membership_asof_and_30d_short():
+    from context_replay import members_at
+    from crt_context import strength, BTC, DAY
+    t = DAY*40
+    history = [(t,["X","Y"]),(t+1,["Y"])]
+    assert not members_at(history,t-1) and "X" not in members_at(history,t+1)
+    prices = {s:{t:D(n),t-30*DAY:D(100)} for s,n in [(BTC,104),("X",98),("Y",98)]}
+    result = strength(prices,members_at(history,t),"X",t,-1)["30"]
+    assert result["pp"]==-6 and result["supports"] and result["percentile"]==50
+
+
+def test_future_ohlcv_never_enters_context():
+    import context_log, settings_store
+    bars,book,d = sample(True)
+    config = settings_store.validate({})
+    args = book.time,d,config,book,{},["METUSDT"],"METUSDT"
+    baseline = context_log.snapshot(bars,*args)
+    future = bars[-1]._replace(end=book.time+STEP,high=D(10000),volume=D(99999))
+    assert baseline==context_log.snapshot(bars+[future],*args)
+    assert baseline["reaction"]["engulf_30m"] is None
+    assert baseline["news"]["bbo_usdt"]==[book.bid*5,book.ask*5]
+    assert not context_log.snapshot(bars[:-1],*args)
+
+
+def test_missing_optional_fields_cannot_break_price_feed():
+    from market_data import closed_bar
+    bar = closed_bar([0,"bad","10","5","8","NaN",899999])
+    assert bar.close==8 and bar.volume is None and bar.open is None
+
+
+def test_collector_uses_server_closed_endpoints(tmp_path,monkeypatch):
+    import bot, context_log
+    from strategy import DAY
+    import threading
+    path = tmp_path/"collector.sqlite"
+    db = bot.database(path)
+    db.close()
+    t = 100*DAY
+    stop = threading.Event()
+    monkeypatch.setattr(stop,"wait",lambda _:stop.set())
+    monkeypatch.setattr(context_log,"prices",{})
+    def market(route,**args):
+        if route=="v1/time":
+            return {"serverTime":t*1000-1}
+        return [[args["startTime"],"5","7","4","6","0",args["endTime"]]]
+    context_log.collect(path,stop,market,"paper")
+    assert set(context_log.prices["BTCUSDT"])=={t-STEP-i*DAY for i in (0,7,30)}
+
+
+def test_offline_policy_not_available_to_worker():
+    import settings_store, pytest
+    for key in settings_store.CONTEXT_MODES:
+        with pytest.raises(ValueError):
+            settings_store.validate({key:"PAPER_FILTER"})
+
+
+def test_replay_parity_and_membership():
+    from context_replay import Experiment, simulate
+    from test_worker import RULES
+    bars,book,_ = sample()
+    t = book.time
+    observations = [bars[-1]._replace(end=t+n) for n in (0,60,120)]
+    journals = []
+    for policy in ("baseline","shadow","strength"):
+        exp = Experiment(policy,{},[(t,["METUSDT"])])
+        result,_,_ = simulate("METUSDT",bars,t,t+180,RULES,observations=observations,experiment=exp)
+        assert result["fills"]==int(policy!="strength")
+        journals.append(exp.journal)
+    assert journals[0]==journals[1] and journals[0]["paper_fills"]
+    exp = Experiment("baseline",{},[(t+180,["METUSDT"])])
+    result,_,_ = simulate("METUSDT",bars,t,t+180,RULES,observations=observations,experiment=exp)
+    assert result["setups"]==0

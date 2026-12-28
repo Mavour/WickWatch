@@ -18,17 +18,20 @@ import signal_queue
 from strategy import DAY, STEP, WEEK, evaluate, monday
 
 
-def simulate(symbol,bars,left,right,rules,threshold=None,observations=None):
+def simulate(symbol,bars,left,right,rules,threshold=None,observations=None,*,experiment=None):
     db = bot.database(":memory:")
     execution = PaperExecution()
     profile = dict(settings_store.DEFAULTS)
     profile.update(atr_mode="OFF" if threshold is None else "PAPER_FILTER",
                    atr_threshold=threshold if threshold is not None else "1")
+    if experiment:
+        experiment.configure(profile)
     with db:
         signal_queue.set_value(db,settings_store.SETTINGS_KEY,settings_store.validate(profile))
     start = bars[0].end-STEP
     eligible = set()
     completed = set()
+    veto = set()
     active = False
     watch_until = 0
     index = -1
@@ -55,6 +58,11 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None):
         history = bars[max(0,(week-WEEK-start)//STEP):index+1]
         book = Book(bar.close-rules.tick,bar.close+rules.tick,now,D(10**6),D(10**6),seq)
         decision = evaluate(symbol,now,history,book,rules.tick,rules=rules,db=db,live=intrabar)
+        if experiment and decision.setup:
+            if decision.code=="PRE_ENTRY_SL":
+                veto.add(decision.setup.confirmed)
+            if decision.setup.confirmed in veto:
+                decision = decision._replace(code="PRE_ENTRY_SL",message="")
         if decision.setup and decision.setup.expires and decision.code not in bot.INVALID_ENTRY:
             watch_until = decision.setup.expires
         elif decision.code in bot.INVALID_ENTRY:
@@ -66,6 +74,8 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None):
             execution.advance(db,symbol,now,decision,history,book,live=intrabar,rules=rules)
             active = bool(db.execute("SELECT 1 FROM paper_trades WHERE status IN "
                                      "('OPEN','TP1_PARTIAL','WAIT_FILL')").fetchone())
+        if experiment and not experiment.member(symbol,now):
+            continue
         if decision.message:
             eligible.add(key)
         if decision.message and key not in completed:
@@ -76,9 +86,13 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None):
                                      risk_budget=budget,cash=cash)
             if check.reason != "OK":
                 continue
+            if experiment and not experiment.accept(key,symbol,now,history,decision):
+                completed.add(key)
+                continue
             with db:
                 paper_worker.promote(db,key,symbol,now,book,rules,decision,
-                                     (setup.confirmed,setup.retest,setup.expires),bars=history)
+                                     (setup.confirmed,setup.retest,setup.expires),bars=history,
+                                     replay_context=experiment.data if experiment else None)
             completed.add(key)
             signal_queue.consume(db,now)
             active = bool(db.execute("SELECT 1 FROM paper_trades WHERE status IN "
@@ -104,6 +118,10 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None):
                   profit_factor=f"{gain/loss:.3f}" if loss else ("inf" if gain else None),
                   max_closed_drawdown=f"{drawdown:.4f}")
     filtered = {key for key, in db.execute("SELECT signal_id FROM atr_audit WHERE filtered=1")}
+    if experiment:
+        experiment.journal = {table:db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
+                              for table in ("paper_signals","paper_trades","paper_fills","paper_margin")}
+        experiment.journal["events"] = db.execute("SELECT event_id,payload FROM execution_events ORDER BY rowid").fetchall()
     db.close()
     return result,wins,filtered
 

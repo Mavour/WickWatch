@@ -56,7 +56,7 @@ def process(db, symbol, rules, now, bars, live, book, execution):
     return execution.advance(db,symbol,now,decision,bars,book,live,rules)
 
 
-def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=()):
+def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,replay_context=None):
     reclaim,retest,expires = candidate
     setup = decision.setup
     if now > expires or (setup and setup.confirmed != reclaim) or decision.code in bot.INVALID_ENTRY:
@@ -82,7 +82,7 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=()):
         signal_queue.reject(db,key,now,check.reason,book)
         return
     filtered,note = atr_guard.observe(db,key,now,bars,setup,paper=True)
-    note += context_log.observe(db,key,symbol,now,bars,book,decision)
+    note += context_log.observe(db,key,symbol,now,bars,book,decision,replay=replay_context)
     if filtered:
         signal_queue.reject(db,key,now,"ATR_FILTERED",book)
     else:

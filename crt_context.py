@@ -1,5 +1,6 @@
 """Read-only context for a CRT decision. Timestamps are exclusive UTC closes."""
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from statistics import median
 from decimal import Decimal as D
 from zoneinfo import ZoneInfo
 
@@ -27,11 +28,17 @@ def window(spec, now):
 
 
 def sessions(bars, now, setup, specs, period):
+    bars = [b for b in bars if b.end<=now]
     ranges,active,events = {},{},[]
+    atrs = wilder(bars,period)
     for name,spec in specs.items():
         for start,end in window(spec,now):
             if end > now:
-                active[name] = start
+                part = [b for b in bars if start < b.end <= now]
+                active[name] = dict(start=start,end=end,high=None,low=None)
+                if part and [b.end for b in part]==list(range(start+STEP,now+1,STEP)):
+                    bar = aggregate(part)
+                    active[name].update(high=bar.high,low=bar.low)
                 continue
             part = [b for b in bars if start < b.end <= end]
             if [b.end for b in part] == list(range(start+STEP,end+1,STEP)):
@@ -49,7 +56,7 @@ def sessions(bars, now, setup, specs, period):
                 if distance > 0:
                     if breach is None:
                         breach = b.end
-                        atr = wilder(bars[:i],period)
+                        atr = atrs[i-period-1] if i>period else None
                         depth = distance
                     depth = max(depth,distance)
                 if breach is None:
@@ -62,7 +69,7 @@ def sessions(bars, now, setup, specs, period):
                         if breach <= end:
                             offsets[other] = (breach-start)//60
                     events.append(dict(source=name,bound=bound,side=side,sweep=breach,
-                        minutes_from_open=offsets,depth_atr=depth/atr[-1] if atr and atr[-1] else None,
+                        minutes_from_open=offsets,depth_atr=depth/atr if atr else None,
                         reclaim=b.end if confirmed else None,
                         confluence=confirmed and side==setup.side and
                         setup.confirmed-14400 < breach <= b.end <= setup.retest))
@@ -152,8 +159,6 @@ def strength(prices, members, symbol, now, side):
 
 
 def risk_context(bars,book,now,period,calendar):
-    from statistics import median
-    from datetime import timezone
     values = wilder(bars,period)
     recent = [v/b.close for v,b in zip(values[-51:-1],bars[-51:-1])]
     ratio = values[-1]/bars[-1].close/median(recent) if recent and median(recent) else None
@@ -174,6 +179,8 @@ def risk_context(bars,book,now,period,calendar):
         warnings.append("THIN_BBO")
     events = []
     for kind,utc,known,source in calendar:
+        if not utc.endswith("Z") or not known.endswith("Z"):
+            continue
         if datetime.fromisoformat(known).timestamp()>now:
             continue
         moment = datetime.fromisoformat(utc)

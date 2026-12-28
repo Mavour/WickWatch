@@ -268,3 +268,7 @@ METUSDT SKIP | WAIT_ENTRY_BAND
 ```
 
 Integrasi memakai [Binance USDⓈ-M](https://developers.binance.com/en/docs/products/derivatives-trading-usds-futures/) pada host fapi.binance.com dengan GET publik untuk time, exchangeInfo, klines, bookTicker dan ticker/price. Pengiriman opsional memakai [Telegram sendMessage](https://core.telegram.org/bots/api#sendmessage).
+
+#### Monday CRT · fase 4
+
+Lihat [pengaturan dan hasil replay konteks](CRT_CONTEXT.md). Fitur baru hanya OFF atau SHADOW. Jalur Telegram tetap memakai validasi CRT dan batas risiko yang sama.
