@@ -45,3 +45,5 @@ Kalibrasi 2–29 November UTC. OOS 30 November–25 Desember UTC. [64 hasil per 
 Satu fill SOL kalibrasi UNVERIFIED dikeluarkan dari P&L closed. Tidak ada sinyal BTC. OOS baseline mencatat PF SOL 6,633 (3 closed), HYPE dan MET 0 (masing-masing 1 closed). PF tak terhingga berarti belum ada loss, dan null berarti tidak ada hasil yang dapat dihitung.
 
 Dari 9.984 candle aset OOS, 517 ber-ATR tinggi, 694 rendah dan 8.773 normal. Ketujuh sinyal OOS terjadi pada ATR normal. Kalibrasi memiliki satu sinyal ATR rendah dan empat normal. Dua winner OOS berasal dari SOL. Session hanya menghindari satu loss MET. Belum ada bukti lintas kondisi volatilitas dan aset yang memadai untuk mengaktifkan filter. Pertahankan SHADOW.
+
+Lihat [replay 12 bulan dan uji konsistensi OOS](CRT_REPLAY_12M.md) untuk perluasan pengujian empat aset.
