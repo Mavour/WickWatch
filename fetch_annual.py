@@ -13,9 +13,13 @@ from context_replay import SYMBOLS
 def fetch(task):
     symbol,interval,date = task
     freq = "monthly" if len(date)==7 else "daily"
+    if interval=="fundingRate":
+        directory = f"fundingRate/{symbol}"
+    else:
+        directory = f"klines/{symbol}/{interval}"
     name = f"{symbol}-{interval}-{date}.zip"
     target = Path(".venv")/name
-    url = f"https://data.binance.vision/data/futures/um/{freq}/klines/{symbol}/{interval}/{name}"
+    url = f"https://data.binance.vision/data/futures/um/{freq}/{directory}/{name}"
     for attempt in range(3):
         try:
             if target.exists():
