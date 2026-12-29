@@ -14,6 +14,7 @@ from contextlib import nullcontext
 
 SETTINGS_KEY = "paper_settings"
 SETTINGS_VERSION = 1
+PENDING_PROFILE = "paper_profile_pending"
 
 # Legacy env defaults (compat). Used only when no persisted setting exists and
 # no owner env override is provided for that field.
@@ -258,6 +259,12 @@ def load(db, now=None):
 def get(db, name, default=None, now=None):
     return ensure(db, now).get(name, default)
 
+def cashflow_epoch(profile):
+    if "_cashflow_epoch" in profile:
+        return int(profile["_cashflow_epoch"])
+    return int(profile["_capital_epoch"]) if profile.get("_capital_origin") == "owner" else -1
+
+
 def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
     now = int(now if now is not None else datetime.now(timezone.utc).timestamp())
     with (nullcontext() if db.in_transaction else db):
@@ -285,6 +292,7 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
         if str(new['capital']) != str(current.get('capital')):
             if db.execute("SELECT 1 FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL') LIMIT 1").fetchone():
                 raise ValueError("Tutup semua posisi PAPER sebelum mengubah modal")
+            new['_cashflow_epoch'] = cashflow_epoch(current)
             new['_capital_epoch'] = now
             new['_capital_origin'] = 'owner'
         for k in DEFAULTS:
@@ -297,8 +305,30 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
         return new, applied
 
 def reset_defaults(db, *, actor="owner", reason="telegram:/setting reset", now=None):
-    base = {k:DEFAULTS[k] for k in DEFAULTS if not k.startswith("atr_") and k not in CONTEXT_MODES + WINDOW_FIELDS}
-    return update(db, base, actor=actor, reason=reason, now=now)
+    with (nullcontext() if db.in_transaction else db):
+        if not db.in_transaction:
+            db.execute("BEGIN IMMEDIATE")
+        if signal_queue.get(db,"venue",["paper"])[0] != "paper":
+            raise ValueError("Profil ini hanya untuk PAPER")
+        if db.execute("SELECT 1 FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL') LIMIT 1").fetchone():
+            signal_queue.set_value(db,PENDING_PROFILE,actor)
+            return None
+        result = update(db,DEFAULTS,actor=actor,reason=reason,now=now)
+        signal_queue.set_value(db,PENDING_PROFILE,None)
+        return result
+
+
+def apply_pending_profile(db,now):
+    if not signal_queue.get(db,PENDING_PROFILE):
+        return
+    if db.execute("SELECT 1 FROM paper_trades WHERE status IN ('OPEN','TP1_PARTIAL') LIMIT 1").fetchone():
+        return
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        actor = signal_queue.get(db,PENDING_PROFILE)
+        if actor:
+            reset_defaults(db,actor=actor,now=now)
+
 
 def legacy_settings():
     # Exact legacy env behavior for compatibility/tests.

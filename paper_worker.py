@@ -120,6 +120,8 @@ def run(db, feed, execution=None, api=None):
         now = int(wall+offset)
         if signal_queue.get(db,"mode") != "split":
             raise SystemExit("Aktifkan strategy worker dengan --split-paper dahulu.")
+        if not api:
+            settings_store.apply_pending_profile(db,now)
         signal_queue.consume(db,now)
         symbols = [r[0] for r in db.execute(
             "SELECT DISTINCT symbol FROM paper_signals JOIN paper_trades USING(id) "

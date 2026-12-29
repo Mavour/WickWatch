@@ -1,4 +1,4 @@
-from decimal import Decimal as D
+from decimal import Decimal as D, ROUND_CEILING
 import os
 
 import bot
@@ -100,7 +100,8 @@ def test_cross_sizing_and_skip_with_exchange_minimum(monkeypatch):
     result = executable_entry(book,now,decision.setup,D(110),RULES.tick,rules=RULES,
                               risk_budget=D(".15"),cash=D(15),db=db,settings_now=now)
     assert result.reason == "OK"
-    assert 20 <= result.leverage <= 50 and result.margin <= D(".40")
+    min_feasible = max(20,int((result.notional/D(".40")).to_integral_value(rounding=ROUND_CEILING)))
+    assert result.leverage == min_feasible <= 50 and result.margin <= D(".40")
     assert result.quantity*result.loss_per_unit <= D(".15")
     assert result.liq_price < decision.setup.stop
     expensive = Rules(RULES.tick,RULES.step,RULES.minimum,D("20"))

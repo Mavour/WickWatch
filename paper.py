@@ -70,10 +70,10 @@ def balance(db, now=None):
     import settings_store
     capital = settings(db, now)[0]
     profile = settings_store._stored(db) or {}
-    epoch = int(profile["_capital_epoch"]) if profile.get("_capital_origin") == "owner" else -1
+    epoch = settings_store.cashflow_epoch(profile)
     return capital + sum((D(pnl) for pnl, in db.execute(
         "SELECT f.pnl FROM paper_fills f JOIN paper_trades t ON t.id=f.trade_id "
-        "WHERE t.status IN ('OPEN','TP1_PARTIAL','CLOSED') AND f.stamp>=?",(epoch,))), D(0))
+        "WHERE t.status IN ('OPEN','TP1_PARTIAL','CLOSED','UNVERIFIED') AND f.stamp>=?",(epoch,))), D(0))
 
 
 def equity(db, now=None):
@@ -84,13 +84,18 @@ def equity(db, now=None):
         "WHERE status IN ('OPEN','TP1_PARTIAL')")), D(0))
 
 
-def daily_blocked(db, now):
-    current = equity(db, now)
+def daily_equity_key(db, now):
     day_key = "equity:" + datetime.fromtimestamp(now,WITA).date().isoformat()
     import settings_store
     profile = settings_store._stored(db) or {}
     if profile.get("_capital_origin") == "owner":
         day_key += f":{profile['_capital_epoch']}"
+    return day_key
+
+
+def daily_blocked(db, now):
+    current = equity(db, now)
+    day_key = daily_equity_key(db, now)
     anchor = signal_queue.get(db,day_key)
     if anchor is None:
         signal_queue.set_value(db,day_key,current)
