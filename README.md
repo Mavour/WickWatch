@@ -274,3 +274,5 @@ Integrasi memakai [Binance USDⓈ-M](https://developers.binance.com/en/docs/prod
 Lihat [pengaturan dan hasil replay konteks](CRT_CONTEXT.md). Fitur baru hanya OFF atau SHADOW. Jalur Telegram tetap memakai validasi CRT dan batas risiko yang sama.
 
 [Hasil walk-forward delapan aset](CRT_WALK.md) · [Cara memperbarui VPS PAPER dengan PM2](VPS_UPDATE.md)
+
+[Order Flow SHADOW dan replay](ORDER_FLOW.md)
