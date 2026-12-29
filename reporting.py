@@ -5,7 +5,7 @@ from datetime import datetime
 from decimal import Decimal as D
 from html import escape
 
-from paper import balance, ledger
+from paper import balance, daily_equity_key, ledger
 from risk import limits, settings
 import signal_queue
 from strategy import DAY, WITA
@@ -27,7 +27,7 @@ def trade_detail(db, key):
                      WHERE id=?""", (key,)).fetchone()
     if not row:
         if rejection:
-            return (f"<b>PAPER MODE · {escape(key)}</b>\n"
+            return (f"<b>{signal_queue.get(db,'venue',['paper'])[0].upper()} MODE · {escape(key)}</b>\n"
                     f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}")
         return "Trade tidak ditemukan. Lihat /trades."
     symbol, side, sent, signal, stop, tp1, tp2, state, entry, filled, closed, risk, reason = row
@@ -60,7 +60,7 @@ def trade_detail(db, key):
             lines.append(f"Latensi sinyal ke fill {max(0,filled-sent)}s · Intent {stamp(attempt[0])}")
     net = ledger(db, key)
     if state in ("OPEN", "TP1_PARTIAL", "CLOSED"):
-        lines.append(f"Net tercatat {net:+.4f} USDT · {net/D(risk):+.2f}R")
+        lines.append(f"Net tercatat {net:+.4f} USDT" + (f" · {net/D(risk):+.2f}R" if risk and D(risk)>0 else ""))
     fills = db.execute("SELECT kind,stamp,price,qty,fee,funding FROM paper_fills WHERE trade_id=? "
                        "ORDER BY stamp,rowid", (key,)).fetchall()
     if fills:
@@ -109,12 +109,16 @@ def stats(db, now, window):
     rows = db.execute("""SELECT id,status,risk,filled_at,symbol FROM paper_signals
         JOIN paper_trades USING(id) WHERE COALESCE(sent_at,0)>=?
         ORDER BY closed_at,id""", (cutoff,)).fetchall()
-    lines = [f"<b>Statistik paper · {window}</b>\n" + metrics(db, rows)]
+    lines = [f"<b>Statistik {signal_queue.get(db,'venue',['paper'])[0].upper()} · {window}</b>\n" + metrics(db, rows)]
     for symbol in sorted({r[4] for r in rows}):
         lines.append(f"<b>{escape(symbol)}</b>\n" + metrics(db, [r for r in rows if r[4] == symbol]))
     lines.append("Periode berdasarkan waktu sinyal. P&amp;L dan drawdown saldo closed dihitung dari trade "
                  "CLOSED terverifikasi. Breakeven masuk sampel tanpa dihitung sebagai win. TP1 pada posisi open belum dihitung.")
     return "\n\n".join(lines)
+
+
+def fmt_drawdown(anchor,equity):
+    return f"{max(D(0),D(anchor)-equity):.4f}" if anchor is not None else "N/A"
 
 
 def reply(db, now, command, arg):
@@ -136,11 +140,28 @@ def reply(db, now, command, arg):
             return (f"<b>{label} · Risiko</b>\nRisiko entry {mode.risk:.2%} · Eksposur {mode.exposure:.2%}\n"
                     f"Batas rugi harian {mode.daily_loss:.2%} · Leverage maksimum {mode.leverage}×")
         total,daily,depth,latency = limits(db, now)
-        capital,risk,_,fee,slip,funding = settings(db, now)
+        from settings_store import runtime_config
+        from risk import _paper_runtime
+        import config
+        profile = _paper_runtime(db,now)
+        indicators = runtime_config(db,now)
+        capital,risk,maker,fee,slip,funding = settings(db, now)
+        funding_note = "asumsi 0" if not funding else f"asumsi {funding:+.4%}/8 jam"
+        shadow = ", ".join(f"{name} {indicators[name+'_mode']}"
+                           for name in ("atr","flow","reaction","session","strength","news"))
         return (f"<b>PAPER MODE · Risiko</b>\nModal {capital:f} USDT · Risiko {risk:.2%} per posisi\n"
                 f"Risiko total {total:.2%} · Batas rugi harian {daily:.2%}\n"
                 f"Latensi {latency:f}s · Maksimum {depth:.0%} kedalaman bid/ask\n"
-                f"Taker {fee:.3%} · Slippage {slip:.3%} · Funding 8 jam {funding:.3%}")
+                f"{profile['margin_mode']} {profile['min_leverage']}–{profile['max_leverage']}×"
+                f" · Margin max {profile['max_margin_per_trade']} · Maks {profile['max_positions']} posisi\n"
+                f"Buffer liq {D(profile['liquidation_buffer']):.2%} · MMR model {D(profile['maintenance_margin_rate']):.3%}"
+                f" · Maintenance amount {profile['maintenance_amount']}\n"
+                f"{profile['entry_model']} · Maker {maker:.3%} · Taker {fee:.3%} · Slippage {slip:.3%}\n"
+                f"Funding {funding_note}\n"
+                f"CRT Senin UTC · 4H / 15m · min {config.MIN_R}R · Zona {D(config.BAND):.1%}\n"
+                f"Retest {config.RETEST_SECONDS//3600} jam · Expiry {config.ENTRY_SECONDS//60} menit"
+                f" · Spread maks {D(config.MAX_SPREAD):.1%}\n"
+                f"ATR {indicators['atr_period']} / {indicators['atr_timeframe']} / {indicators['atr_threshold']}×\n{shadow}")
     if command == "health":
         health = signal_queue.get(db,"health",{})
         pending = db.execute("SELECT COUNT(*) FROM execution_events WHERE consumed_at IS NULL").fetchone()[0]
@@ -162,7 +183,7 @@ def reply(db, now, command, arg):
             return "Gunakan /stats 7d, /stats 30d atau /stats all."
         return stats(db, now, arg or "all")
     if command == "trades":
-        lines = ["<b>10 paper trade terakhir</b>"]
+        lines = [f"<b>{label} · 10 trade terakhir</b>"]
         for key,state,entry,stop,risk in db.execute(
             "SELECT id,status,entry,stop,risk FROM paper_trades JOIN paper_signals USING(id) "
             "ORDER BY sent_at DESC,id DESC LIMIT 10"):
@@ -194,10 +215,9 @@ def reply(db, now, command, arg):
         positions.append(f"<code>{escape(key)}</code> · {unrealized:+.4f} USDT · Quote {stamp(checked)}")
     if command == "positions":
         return "<b>PAPER MODE · Posisi</b>\n" + ("\n".join(positions) or "Belum ada posisi open.")
-    day = datetime.fromtimestamp(now,WITA).date().isoformat()
-    anchor = signal_queue.get(db,"equity:"+day)
-    drawdown = max(D(0),D(anchor)-cash-pnl) if anchor is not None else D(0)
+    anchor = signal_queue.get(db,daily_equity_key(db,now))
+    drawdown = fmt_drawdown(anchor,cash+pnl)
     return (f"<b>PAPER MODE · Portfolio</b>\nSaldo {cash:.4f} · Equity {cash+pnl:.4f} USDT\n"
-            f"Realized P&amp;L {cash-settings(db, now)[0]:+.4f} · Unrealized {pnl:+.4f} USDT\n"
-            f"Drawdown dari awal hari {drawdown:.4f} USDT\n"
+            f"Cashflow ledger {cash-settings(db, now)[0]:+.4f} · Unrealized {pnl:+.4f} USDT\n"
+            f"Drawdown dari awal hari {drawdown} USDT\n"
             f"Posisi open {len(positions)}\n" + "\n".join(positions))

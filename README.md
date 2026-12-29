@@ -276,3 +276,13 @@ Lihat [pengaturan dan hasil replay konteks](CRT_CONTEXT.md). Fitur baru hanya OF
 [Hasil walk-forward delapan aset](CRT_WALK.md) · [Cara memperbarui VPS PAPER dengan PM2](VPS_UPDATE.md)
 
 [Order Flow SHADOW dan replay](ORDER_FLOW.md)
+
+### Dashboard Telegram dan preset PAPER
+
+Ketik /menu untuk membuka kartu PNG lokal, dengan navigasi inline ke Dashboard, Posisi, Statistik, Riwayat, Kalender P&L, Pengaturan dan Health. Kalender memakai tanggal close WITA. Statistik memakai waktu close untuk jendela 7d, 30d dan all. Kurva mulai dari nol dan memperlihatkan akumulasi P&L trade closed dengan fill tercatat. Saldo dashboard memakai ledger cashflow termasuk fee, funding, dan TP yang benar-benar tercatat pada trade UNVERIFIED. Statistik dan kalender mengecualikan UNVERIFIED.
+
+Kartu posisi memakai leverage, notional dan margin awal dari paper_margin. Margin sisa ditaksir proporsional terhadap kuantitas sisa. ROE memakai estimasi uPnL setelah taker dan slippage keluar dibagi margin sisa. Riwayat tanpa data margin atau bukti TP1 diberi N/A. Untuk DEMO/LIVE, saldo memakai snapshot venue dan rincian yang belum dipersist tetap N/A. PAPER menampilkan asumsi funding efektif di /risk, dengan default nol.
+
+Pilih Pengaturan → Terapkan Profil $15 untuk memakai settings_store.DEFAULTS termasuk semua mode SHADOW. Jika posisi masih terbuka, executor PAPER menerapkan preset saat sudah flat. Jadwal tersimpan dan bisa dibatalkan dari Pengaturan. Perubahan capital mengganti modal dasar dan kunci drawdown harian, dengan cashflow yang sudah masuk saldo tetap dibawa. Jurnal dan posisi tidak ditulis ulang.
+
+Kartu dirender oleh Pillow dan dikirim dengan sendPhoto, tanpa hosting. Ikuti [panduan update dan backup VPS](VPS_UPDATE.md).

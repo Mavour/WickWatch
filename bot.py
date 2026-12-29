@@ -24,6 +24,7 @@ import watchlist
 from paper import PaperExecution, migrate
 import signal_queue
 import reporting
+import telegram_dashboard
 import settings_menu
 from market_data import book_quote, closed_bar, listed_ticks
 from display import MENU, REASONS, UNHEALTHY, asset_block, range_text, status_text, telegram_alert
@@ -153,13 +154,25 @@ def history(symbol, now, cache=None):
 
 class Rejected(Exception):
     def __init__(self, response):
+        self.code = response.get("error_code")
         self.delay = int(response.get("parameters", {}).get("retry_after", 30))
         super().__init__("Telegram rejected request")
 
 
-def telegram_call(token, method, **fields):
-    request = Request(f"https://api.telegram.org/bot{token}/{method}",
-                      data=urlencode(fields).encode())
+def telegram_call(token, method, *, photo=None, **fields):
+    headers = {}
+    data = urlencode(fields).encode()
+    if photo is not None:
+        from uuid import uuid4
+        boundary = uuid4().hex
+        headers["Content-Type"] = f"multipart/form-data; boundary={boundary}"
+        parts = [f'--{boundary}\r\nContent-Disposition: form-data; name="{k}"\r\n\r\n{v}\r\n'.encode()
+                 for k,v in fields.items()]
+        parts.append((f'--{boundary}\r\nContent-Disposition: form-data; name="photo"; '
+                      'filename="wickwatch.png"\r\nContent-Type: image/png\r\n\r\n').encode())
+        parts.extend((photo,f"\r\n--{boundary}--\r\n".encode()))
+        data = b"".join(parts)
+    request = Request(f"https://api.telegram.org/bot{token}/{method}",data=data,headers=headers)
     try:
         with urlopen(request, timeout=fields.get("timeout", 0) + 10) as response:
             data = json.load(response)
@@ -184,17 +197,26 @@ def telegram_sender(mode="paper"):
         options = {}
         if isinstance(message,settings_menu.View):
             options["reply_markup"] = json.dumps({"inline_keyboard":message.buttons})
+        if isinstance(message,telegram_dashboard.Card):
+            try:
+                result = telegram_call(token,"sendPhoto",chat_id=chat,caption=message.caption,
+                                       photo=message.photo,**options)
+            except Rejected as exc:
+                if exc.code not in (400,413,415):
+                    raise
+            else:
+                return telegram_message_id(result)
         if message.startswith("[") and "\nhttps://www.binance.com/en/futures/" in message:
             chart = message.rsplit("\n", 1)[1]
             message = telegram_alert(message)
             options["reply_markup"] = json.dumps({"inline_keyboard": [
                 [{"text": "Chart Binance", "url": chart}],
-                [{"text": "Portfolio", "callback_data": "paper"},
-                 {"text": "Statistik", "callback_data": "stats"}],
+                [{"text": "Dashboard", "callback_data": "ui:dashboard"},
+                 {"text": "Menu", "callback_data": "ui:menu"}],
             ]})
         if message == MENU:
             options["reply_markup"] = json.dumps({
-                "keyboard": [["/status", "/range", "/ping"], ["/met", "/hype", "/sol"]],
+                "keyboard": [["/menu", "/status", "/range"], ["/met", "/hype", "/sol"]],
                 "resize_keyboard": True,
             })
         label = f"{mode.upper()} MODE"
@@ -204,11 +226,15 @@ def telegram_sender(mode="paper"):
             message = f"<b>{label}</b>\n" + message
         result = telegram_call(token, "sendMessage", chat_id=chat, text=message,
                                parse_mode="HTML", disable_web_page_preview="true", **options)
-        message_id = result["message_id"]
-        if not isinstance(message_id, int) or message_id <= 0:
-            raise ValueError("Missing Telegram message ID")
-        return message_id
+        return telegram_message_id(result)
     return send
+
+
+def telegram_message_id(result):
+    message_id = result["message_id"]
+    if not isinstance(message_id, int) or message_id <= 0:
+        raise ValueError("Missing Telegram message ID")
+    return message_id
 
 
 ASSET_COMMANDS = {s.removesuffix("USDT").lower(): s for s in config.SYMBOLS}
@@ -233,6 +259,7 @@ COMMANDS = {
     "resume": "Lanjutkan entry paper",
     "health": "Status feed, executor dan antrean",
     "setting": "Pengaturan simulasi PAPER",
+    "menu": "Dashboard dan menu WickWatch",
 }
 
 
@@ -243,6 +270,8 @@ def register_commands(token, chat):
 
 
 def command_reply(db, now, command, argument=""):
+    if command in ("menu","positions"):
+        return telegram_dashboard.show(db,now,command)
     if command == "setting":
         return settings_menu.show(db,now,argument)
     if command in ("paper", "stats", "trades", "trade", "positions", "risk", "pause", "resume", "health"):
@@ -289,12 +318,18 @@ def poll_status(db, token, chat, send, offset):
             command = callback.get("data")
             if (source.get("type") == "private" and str(source.get("id")) == chat
                     and str(actor.get("id")) == chat and isinstance(command,str)
-                    and (command in ("paper","stats") or command.startswith("cfg:"))):
+                    and (command in ("paper","stats") or command.startswith(("cfg:","ui:")))):
                 telegram_call(token, "answerCallbackQuery", callback_query_id=callback["id"])
+                if command=="ui:noop":
+                    continue
                 key = f"status:{update['update_id']}"
                 if not db.execute("SELECT 1 FROM deliveries WHERE id=?",(key,)).fetchone():
-                    message = (settings_menu.show(db,now,command[4:],actor=chat)
-                               if command.startswith("cfg:") else command_reply(db,now,command))
+                    if command.startswith("cfg:"):
+                        message = settings_menu.show(db,now,command[4:],actor=chat)
+                    elif command.startswith("ui:"):
+                        message = telegram_dashboard.show(db,now,command[3:])
+                    else:
+                        message = command_reply(db,now,command)
                     send_command_reply(db,key,message,send)
             continue
         if (source.get("type") == "private" and str(source.get("id")) == chat

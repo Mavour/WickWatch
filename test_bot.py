@@ -319,7 +319,7 @@ def test_telegram_menu_and_commands(monkeypatch):
     assert "belum terkunci" in bot.command_reply(db, MON, "range")
     commands = ["start", "help", "status", "range", "ping", "met", "hype", "sol",
                 "coins", "add", "remove", "coin", "paper", "stats", "trades", "trade",
-                "positions", "risk", "pause", "resume", "health", "setting"]
+                "positions", "risk", "pause", "resume", "health", "setting", "menu"]
     api = Mock()
     monkeypatch.setattr(bot, "telegram_call", api)
     bot.register_commands("fake", "42")

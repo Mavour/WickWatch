@@ -38,17 +38,24 @@ def show(db, now, argument="", *, actor="owner"):
     back = [("‹ Pengaturan","cfg:home")]
     if key in ("","home"):
         return View("<b>PAPER · Pengaturan</b>\nPilih pengaturan risiko atau eksekusi.",
-                    [[(name,f"cfg:{group}")] for group,(name,_) in GROUPS.items()]
-                    + [[("Profil $15","cfg:profile")]])
+                    [[("Terapkan Profil $15","cfg:apply15")]]
+                    + ([[("Batalkan profil tertunda","cfg:cancel15")]] if signal_queue.get(db,store.PENDING_PROFILE) else [])
+                    + [[(name,f"cfg:{group}")] for group,(name,_) in GROUPS.items()]
+                    + [[("‹ Menu","ui:menu")]])
     if key == "profile":
         return View("Terapkan profil PAPER $15, CROSS 20×–50×, margin maks $0,40, "
                     "risiko total 1% dan batas rugi harian 2%?",[[("Terapkan","cfg:apply15")],back])
     if key == "apply15":
         try:
-            store.reset_defaults(db,actor=actor,now=now)
+            result = store.reset_defaults(db,actor=actor,now=now)
         except ValueError as exc:
             return f"Perubahan ditolak · {escape(str(exc))}"
-        return View("Profil PAPER $15 tersimpan.",[back])
+        return View("Profil PAPER $15 tersimpan." if result else
+                    "Profil dijadwalkan setelah posisi PAPER selesai.",[back])
+    if key == "cancel15":
+        with db:
+            signal_queue.set_value(db,store.PENDING_PROFILE,None)
+        return View("Jadwal profil dibatalkan.",[back])
     if key in GROUPS:
         name, keys = GROUPS[key]
         body = "\n".join(f"{k} · <code>{escape(str(values[k]))}</code>" for k in keys)

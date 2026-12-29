@@ -23,7 +23,7 @@ MENU = (
     "/risk  ·  /pause  ·  /resume  ·  /health\n\n"
     "<b>Kontrol bot</b>\n"
     "/ping  ·  Cek respons Telegram\n"
-    "/start  ·  Menu utama     /help  ·  Bantuan\n\n"
+    "/menu  ·  Dashboard     /start  ·  Mulai     /help  ·  Bantuan\n\n"
     "🔔 Setup → Entry → TP / SL simulasi\n"
     "Ringkasan harian pukul 09.25 WITA"
 )
