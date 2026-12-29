@@ -4,9 +4,11 @@ from html import escape
 import json
 import settings_store as store
 import signal_queue
+from order_flow import STATES
 
 
 GROUPS = {
+    "flow": ("Order Flow SHADOW",("flow_mode",)),
     "session": ("Session Context",("session_mode",*store.WINDOW_FIELDS)),
     "reaction": ("Reaction Quality",("reaction_mode",)),
     "strength": ("Relative Strength",("strength_mode",)),
@@ -50,6 +52,10 @@ def show(db, now, argument="", *, actor="owner"):
     if key in GROUPS:
         name, keys = GROUPS[key]
         body = "\n".join(f"{k} · <code>{escape(str(values[k]))}</code>" for k in keys)
+        if key == "flow":
+            counts = dict(db.execute("SELECT json_extract(snapshot,'$.flow.status'),count(*) "
+                                     "FROM crt_audit WHERE json_type(snapshot,'$.flow')='object' GROUP BY 1"))
+            body += "\n" + " · ".join(f"{status} {counts.get(status,0)}" for status in STATES)
         if key == "atr":
             policy = f"{values['atr_mode']}:{values['atr_timeframe']}:{values['atr_period']}:{values['atr_threshold']}"
             rows = db.execute("SELECT snapshot,filtered FROM atr_audit WHERE policy=?",(policy,)).fetchall()

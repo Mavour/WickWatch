@@ -36,7 +36,8 @@ def closed_bar(row):
     if row[0] % (STEP*1000) or row[6]+1 != row[0]+STEP*1000:
         raise ValueError("Invalid kline time")
     return Bar(row[0]//1000+STEP, *map(D,row[2:5]),
-               optional_value(row[1]), optional_value(row[5]))
+               optional_value(row[1]), optional_value(row[5]),
+               optional_value(row[9]) if len(row)>9 else None)
 
 
 def book_quote(book):

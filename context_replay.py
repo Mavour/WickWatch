@@ -47,7 +47,8 @@ def read(folder,symbol,start,end,interval):
                         continue
                     if t!=start+(len(bars)+1)*step or int(row[0])!=(t-step)*1000:
                         raise ValueError(f"Gap in {name} at {t}")
-                    bars.append(Bar(t,*map(D,row[2:5]),D(row[1]),D(row[5])))
+                    bars.append(Bar(t,*map(D,row[2:5]),D(row[1]),D(row[5]),
+                                    D(row[9]) if len(row)>9 else None))
     if len(bars)*step!=end-start:
         raise ValueError(f"Incomplete {symbol}")
     return bars

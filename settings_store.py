@@ -32,7 +32,7 @@ LEGACY = {
 }
 
 # New PAPER profile defaults (applied on first initialization when env not set).
-CONTEXT_MODES = ("session_mode","reaction_mode","strength_mode","news_mode")
+CONTEXT_MODES = ("session_mode","reaction_mode","strength_mode","news_mode","flow_mode")
 WINDOW_FIELDS = ("asia_window","london_window","new_york_window")
 DEFAULTS = {
     **dict.fromkeys(CONTEXT_MODES,"SHADOW"),

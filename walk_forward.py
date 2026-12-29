@@ -73,7 +73,7 @@ def tick_from(bars,start,left):
     return D(10)**min(b.close.normalize().as_tuple().exponent for b in bars if start<b.end<=left)
 
 
-def run(symbol):
+def run(symbol,*,policies=("baseline",COMBO), make_trial=Trial, prefix="walk"):
     manifest = {name:digest for digest,name in
                 (line.split() for line in (CACHE/"walk.sha256").read_text().splitlines())}
     for s,kind,month in tasks():
@@ -83,17 +83,19 @@ def run(symbol):
                 raise ValueError(f"Missing checksum or changed file {filename}")
     rates = funding(symbol)
     bars = read(CACHE,symbol,FIRST-SPAN,FIRST+8*SPAN,"15m")
-    path = CACHE/f"walk-{symbol}.jsonl"
+    path = CACHE/f"{prefix}-{symbol}.jsonl"
     with path.open("w",encoding="utf8") as output:
         for start,left,right in folds():
             obs = read(CACHE,symbol,left,right,"1m")
             tick = tick_from(bars,start,left)
             rules = Rules(tick,D(".01"),D(".01"),D(5))
             decisions = {}
-            for policy in ("baseline",COMBO):
-                trial = Trial(policy,tick,decisions)
+            for policy in policies:
+                trial = make_trial(policy,tick,decisions)
+                if hasattr(trial,"calibrate"):
+                    trial.calibrate(bars,start,left)
                 trial.history = [(start,UNIVERSE)]
-                engine = PaperExecution() if policy=="baseline" else ExitTrial("boundary")
+                engine = ExitTrial("boundary") if policy==COMBO else PaperExecution()
                 metrics,_,_ = simulate(symbol,bars,left,right,rules,observations=obs,
                     experiment=trial,execution=Carry(engine,rates))
                 journal = trial.journal
@@ -109,6 +111,8 @@ def run(symbol):
                               unverified=[r[0] for r in journal["paper_trades"] if r[1]=="UNVERIFIED"],
                               open_end=[r[0] for r in journal["paper_trades"] if r[1] in ("OPEN","TP1_PARTIAL")],
                               trades=trial.outcomes)
+                if hasattr(trial,"threshold"):
+                    result.update(threshold=str(trial.threshold),blocked=sorted(trial.blocked))
                 print(json.dumps(result),file=output,flush=True)
             del obs,decisions
     return symbol
@@ -130,7 +134,9 @@ def summarize(rows,policy):
         rr += pnl/D(trade["risk"])
         fees += D(trade["fee"])
         carry += D(trade["carry"])
-    return dict(policy=policy,signals=sum(r["signals"] for r in selected),fills=len(fills),
+    stopped = {t["id"] for r in rows if r["policy"]=="baseline" for t in r["trades"] if t["reason"]=="SL"}
+    blocked = {key for r in selected for key in r.get("blocked",[])}
+    summary = dict(policy=policy,signals=sum(r["signals"] for r in selected),fills=len(fills),
                 unverified=sum(len(r["unverified"]) for r in selected),
                 open_end=sum(len(r["open_end"]) for r in selected),closed=len(trades),
                 wins=sum(D(t["pnl"])>0 for t in trades),stops=sum(t["reason"]=="SL" for t in trades),
@@ -139,13 +145,16 @@ def summarize(rows,policy):
                 net=round(net,6),expectancy_r=round(rr/len(trades),4) if trades else None,
                 profit_factor=round(gain/loss,4) if loss else ("inf" if gain else None),
                 drawdown=round(dd,6))
+    if any("blocked" in r for r in selected):
+        summary["baseline_sl_blocked"] = len(stopped&blocked)
+    return summary
 
 
-def report():
+def report(*,policies=("baseline",COMBO), prefix="walk", output="CRT_WALK"):
     raw = []
     for symbol in UNIVERSE:
-        records = list(map(json.loads,(CACHE/f"walk-{symbol}.jsonl").read_text().splitlines()))
-        expected = [(date(a),date(b),date(c),policy) for a,b,c in folds() for policy in ("baseline",COMBO)]
+        records = list(map(json.loads,(CACHE/f"{prefix}-{symbol}.jsonl").read_text().splitlines()))
+        expected = [(date(a),date(b),date(c),policy) for a,b,c in folds() for policy in policies]
         actual = [(r["train"],r["test"],r["end_exclusive"],r["policy"]) for r in records]
         if actual!=expected or any(r["symbol"]!=symbol for r in records):
             raise ValueError(f"Incomplete study: {symbol}")
@@ -160,9 +169,9 @@ def report():
     groups = [("all",raw),("new_assets",[r for r in raw if r["symbol"]!="SOLUSDT"])]
     for key in ("test","symbol"):
         groups.extend((label,[r for r in raw if r[key]==label]) for label in sorted({r[key] for r in raw}))
-    results = [dict(group=label,**summarize(rows,policy)) for label,rows in groups for policy in ("baseline",COMBO)]
-    Path("CRT_WALK.jsonl").write_text("".join(json.dumps(r)+"\n" for r in raw),encoding="utf8")
-    with open("CRT_WALK.csv","w",encoding="utf8",newline="") as stream:
+    results = [dict(group=label,**summarize(rows,policy)) for label,rows in groups for policy in policies]
+    Path(output+".jsonl").write_text("".join(json.dumps(r)+"\n" for r in raw),encoding="utf8")
+    with open(output+".csv","w",encoding="utf8",newline="") as stream:
         writer = csv.DictWriter(stream,fieldnames=list(results[0]),lineterminator="\n")
         writer.writeheader()
         writer.writerows(results)

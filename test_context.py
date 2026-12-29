@@ -68,6 +68,7 @@ def test_menu_and_shadow_payload(tmp_path):
     bars,book,d = sample()
     now = book.time+2
     book = replace(book,time=now)
+    bars = [b._replace(volume=D(10),taker_buy=D(8)) for b in bars]
     payloads = []
     for mode in ("OFF","SHADOW"):
         path = tmp_path/(mode+".sqlite")
@@ -85,7 +86,9 @@ def test_menu_and_shadow_payload(tmp_path):
             paper_worker.promote(db,"same","METUSDT",now,book,RULES,d,(s.confirmed,s.retest,s.expires),bars=bars)
         payloads.append(db.execute("SELECT payload FROM execution_events").fetchone()[0])
         assert bool(db.execute("SELECT 1 FROM crt_audit").fetchone())==(mode=="SHADOW")
-        assert ("RS vs BTC" in db.execute("SELECT note FROM execution_notices").fetchone()[0])==(mode=="SHADOW")
+        note, = db.execute("SELECT note FROM execution_notices").fetchone()
+        assert ("RS vs BTC" in note)==(mode=="SHADOW")
+        assert ("Order Flow SHADOW · SUPPORT" in note)==(mode=="SHADOW")
         db.close()
     assert payloads[0]==payloads[1]
 
@@ -111,7 +114,8 @@ def test_future_ohlcv_never_enters_context():
     assert baseline==context_log.snapshot(bars+[future],*args)
     assert baseline["reaction"]["engulf_30m"] is None
     assert baseline["news"]["bbo_usdt"]==[book.bid*5,book.ask*5]
-    assert not context_log.snapshot(bars[:-1],*args)
+    assert context_log.snapshot(bars[:-1],*args)=={
+        "flow":{"status":"UNAVAILABLE","source":"BINANCE_KLINE"}}
 
 
 def test_missing_optional_fields_cannot_break_price_feed():

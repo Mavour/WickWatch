@@ -17,6 +17,7 @@ class Bar(NamedTuple):
     close: D
     open: D | None = None
     volume: D | None = None
+    taker_buy: D | None = None
 
 
 class Quote(NamedTuple):

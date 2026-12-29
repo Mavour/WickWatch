@@ -8,6 +8,7 @@ import time
 from http.client import HTTPException
 
 import crt_context as ctx
+import order_flow
 from market_data import closed_bar
 import settings_store as store
 from strategy import DAY, STEP
@@ -79,9 +80,10 @@ def calendar():
 
 def snapshot(bars,now,decision,config,book,quotes,members,symbol):
     setup = decision.setup
+    flow = {"flow":order_flow.snapshot(bars,now,decision)} if config["flow_mode"]=="SHADOW" else {}
     bars = [b for b in bars if b.end<=now]
     if not bars or bars[-1].end!=now//STEP*STEP or any(b.end-a.end!=STEP for a,b in zip(bars,bars[1:])):
-        return {}
+        return flow
     period = config["atr_period"]
     windows = {name:config[name+"_window"] for name in ctx.WINDOWS}
     sources = {
@@ -97,7 +99,7 @@ def snapshot(bars,now,decision,config,book,quotes,members,symbol):
                 data[name] = measure()
             except (ArithmeticError,ValueError,LookupError,TypeError,OSError,OverflowError):
                 data[name] = None
-    return data
+    return data | flow
 
 
 def note(data):
@@ -118,6 +120,17 @@ def note(data):
         rs = data["strength"] or {}
         lines.append("RS vs BTC · "+" / ".join(f"{k}D "+(f"{rs[k]['pp']:+.2f} pp" if k in rs else "UNKNOWN")
                                                for k in ("7","30")))
+    if "flow" in data:
+        flow = data["flow"]
+        line = f"Order Flow SHADOW · {flow['status']}"
+        if "score" in flow:
+            line += " · Δ sweep / 4H / 15m " + " / ".join(
+                f"{float(flow[p]['normalized']):+.0%}" for p in ("sweep","reclaim","retest"))
+            flags = [name for name in ("divergence","absorption")
+                     if any(flow[p][name] for p in ("sweep","reclaim","retest"))]
+            if flags:
+                line += " · " + ", ".join(flags)
+        lines.append(line)
     if "news" in data:
         risk = data["news"] or {}
         lines.append("Calendar "+(", ".join(e["kind"] for e in risk.get("events") or []) or "UNKNOWN"))
