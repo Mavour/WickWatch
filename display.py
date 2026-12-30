@@ -76,12 +76,14 @@ def price(value):
     return f"{whole}.{fraction}" if fraction else whole
 
 
-def telegram_alert(message):
+def telegram_alert(message, mode="paper"):
     heading, body = message.split("\n", 1)
     body, url = body.rsplit("\n", 1)
     icon = "🟢" if " LONG " in heading else "🔴"
+    footer = ("TP/SL dipantau dari quote di atas. Simulasi tanpa order." if mode=="paper" else
+              "Entry IOC di akun DEMO. Status fill dan proteksi mengikuti rekonsiliasi Binance.")
     return (f"{icon} <b>{escape(heading)}</b>\n<b>ENTRY READY</b>\n{escape(body)}\n"
-            "<i>TP/SL dipantau dari quote di atas. Simulasi tanpa order.</i>\n"
+            f"<i>{footer}</i>\n"
             f'<a href="{escape(url)}">Buka chart Binance ↗</a>')
 
 

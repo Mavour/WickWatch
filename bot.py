@@ -208,7 +208,7 @@ def telegram_sender(mode="paper"):
                 return telegram_message_id(result)
         if message.startswith("[") and "\nhttps://www.binance.com/en/futures/" in message:
             chart = message.rsplit("\n", 1)[1]
-            message = telegram_alert(message)
+            message = telegram_alert(message,mode)
             options["reply_markup"] = json.dumps({"inline_keyboard": [
                 [{"text": "Chart Binance", "url": chart}],
                 [{"text": "Dashboard", "callback_data": "ui:dashboard"},

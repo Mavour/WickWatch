@@ -5,6 +5,7 @@ from binance_futures import BinanceError
 import bot
 from execution_mode import load
 from paper import daily_blocked, daily_equity_key
+from risk import executable_entry
 import settings_store
 import signal_queue
 from strategy import cycle_id
@@ -135,3 +136,81 @@ def test_live_stays_locked_with_legacy_flags(monkeypatch):
         monkeypatch.setenv(key,value)
     with pytest.raises(ValueError,match="LIVE locked"):
         load(now=2)
+
+
+def test_cancel_ack_is_verified_before_closing_journal():
+    db,key,book,_,api,adapter,mode = open_scenario()
+    adapter.recover(db,"METUSDT",book.time+1,RULES)
+    api.qty = D(0)
+    stop = venue.client_id("demo",key,"SL")
+    api.protects[stop]["algoStatus"] = "FINISHED"
+    api.fills = [
+        dict(id=i,orderId=order,price="100",qty=".5",commission="0.01",commissionAsset="USDT",
+             realizedPnl="0",time=(book.time+i)*1000)
+        for i,order in enumerate((1,int(api.protects[stop]["actualOrderId"])),1)
+    ]
+    original = api.call
+
+    def call(method, **p):
+        data = original(method,**p)
+        if method=="cancel_algo":
+            return dict(algoId=data["algoId"],clientAlgoId=p["clientAlgoId"],code="200",msg="success")
+        return data
+
+    api.call = call
+    adapter.recover(db,"METUSDT",book.time+3,RULES)
+    assert signal_queue.get(db,"venue_block") is None
+    assert db.execute("SELECT status FROM paper_trades").fetchone()==("CLOSED",)
+    assert all(row==("CANCELED",) for row in db.execute("SELECT status FROM venue_orders WHERE role LIKE 'TP%'"))
+
+
+def test_demo_confirms_adaptive_leverage_before_submitting_ioc():
+    db,key,bars,book,d,api,adapter = scenario()
+    original = api.call
+    leverage = 10
+    submissions = []
+
+    def call(method, **p):
+        nonlocal leverage
+        if method=="symbol":
+            return [dict(leverage=leverage,marginType="CROSSED",maxNotionalValue="50000")]
+        if method=="brackets":
+            return dict(symbol="METUSDT",brackets=[dict(notionalFloor=0,notionalCap=50000,
+                        initialLeverage=50,maintMarginRatio=.005,cum=0)])
+        if method=="funding":
+            return {"lastFundingRate":"0.0001"}
+        if method=="leverage":
+            leverage = p["leverage"]
+            submissions.append("LEVERAGE")
+            return {"leverage":leverage}
+        if method=="order":
+            submissions.append("ENTRY")
+            return dict(orderId=1,status="EXPIRED",executedQty="0")
+        return original(method,**p)
+
+    api.call = call
+    adapter = venue.BinanceExecution(replace(adapter.mode,managed=True,exposure=D(".0267"),
+                                       daily_loss=D(".02"),leverage=50),api,clock=lambda:book.time)
+    adapter.advance(db,"METUSDT",book.time,d,bars,book,rules=RULES)
+    assert submissions == ["LEVERAGE"] and 20 <= leverage <= 50
+    adapter.advance(db,"METUSDT",book.time,d,bars,book,rules=RULES)
+    assert submissions == ["LEVERAGE","ENTRY"]
+    sizing = signal_queue.get(db,f"venue_sizing:{key}")
+    assert D(sizing["margin"]) <= D("2.67")
+    assert sizing["leverage"] == leverage
+
+
+def test_paper_risk_cap_tracks_equity_and_rejects_min_notional():
+    db = bot.database(":memory:")
+    _,book,d = sample()
+    book = replace(book,time=book.time+2)
+    settings_store.init_runtime(db,book.time)
+    for capital in map(D,("15","50","100")):
+        check = executable_entry(book,book.time,d.setup,d.levels.high,RULES.tick,rules=RULES,
+                                 db=db,equity=capital,risk_budget=capital*D(".01"),cash=capital,tp1=d.levels.mid)
+        assert check.reason=="OK"
+        assert check.margin<=capital*D(".0267") and check.quantity*check.loss_per_unit<=capital*D(".01")
+    expensive = replace(RULES,notional=D(50))
+    check = executable_entry(book,book.time,d.setup,d.levels.high,RULES.tick,rules=expensive,
+                             db=db,equity=D(15),risk_budget=D(".15"),cash=D(15),tp1=d.levels.mid)
+    assert check.reason=="MIN_NOTIONAL"

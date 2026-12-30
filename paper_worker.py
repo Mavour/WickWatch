@@ -67,6 +67,9 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
     if not decision.message or setup.retest != retest:
         signal_queue.reject(db,key,now,decision.code,book)
         return
+    if signal_queue.get(db,"paused",False):
+        signal_queue.reject(db,key,now,"PAUSED",book)
+        return
     if mode:
         if retest <= mode.activated:
             signal_queue.reject(db,key,now,"RETEST_BEFORE_ACTIVATION",book)
@@ -76,6 +79,13 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
             signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note),venue_fee=mode.fee,
                                  notify=not mode.managed)
         db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
+        return
+    if db.execute("SELECT 1 FROM paper_trades WHERE status IN "
+                  "('WAIT_FILL','OPEN','TP1_PARTIAL') LIMIT 1").fetchone():
+        signal_queue.reject(db,key,now,"MAX_POSITIONS",book)
+        return
+    if daily_blocked(db,now):
+        signal_queue.reject(db,key,now,"DAILY_LOSS",book)
         return
     budget,cash = entry_budget(db, now)
     target = decision.levels.high if setup.side == 1 else decision.levels.low
@@ -264,7 +274,10 @@ def main():
         with execution_mode.worker_lock(path), bot.database(path) as db:
             execution_mode.bind(db,mode)
             if mode.name == "paper":
-                settings_store.init_runtime(db, int(time.time()))
+                now = int(time.time())
+                settings_store.init_runtime(db,now)
+                settings_store.update(db,{"atr_mode":"SHADOW","flow_mode":"SHADOW"},
+                                      actor="wickwatch",reason="forward-validation",now=now)
             stream = None
             execution = None
             if api:

@@ -585,17 +585,20 @@ class BinanceExecution:
                                        missing_status="MISSING_UNCONFIRMED")
                     if data is None:
                         continue
-                    exchange_id = data.get("actualOrderId") if is_algo else data.get("orderId")
-                    if exchange_id and str(exchange_id) != "0":
-                        confirmed_ids[str(exchange_id)] = role
                     if is_algo and not pos and data.get("algoStatus") == "NEW":
                         cancelled = self.api.call("cancel_algo",clientAlgoId=cid)
-                        if not isinstance(cancelled,dict) or cancelled.get("algoStatus") not in ALGO_TERMINAL:
+                        if cancelled.get("algoStatus") in ALGO_TERMINAL:
+                            data = self.log_order(db,cid,cancelled,True)
+                        else:
+                            data = self.lookup(db,cid,symbol,True)
+                        if data["algoStatus"] not in ALGO_TERMINAL:
                             raise BinanceError("CANCEL_UNCONFIRMED")
-                        self.log_order(db,cid,cancelled,True)
                     elif not pos and ((is_algo and data["algoStatus"] not in ALGO_TERMINAL)
                                       or (not is_algo and data["status"] not in TERMINAL)):
                         raise BinanceError("EXIT_TERMINAL_UNCONFIRMED")
+                    exchange_id = data.get("actualOrderId") if is_algo else data.get("orderId")
+                    if exchange_id and str(exchange_id) != "0":
+                        confirmed_ids[str(exchange_id)] = role
 
                 if pos:
                     mark = D(pos["markPrice"])

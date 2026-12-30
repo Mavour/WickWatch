@@ -174,9 +174,13 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
         if side * (level - reference) > 0 and side * (levels.mid - level) > 0:
             if rejected(bars[672:], level, side):
                 return skip("WEEKLY_REJECTION")
+    bankroll = None
+    if db is not None and rules and venue_fee is None:
+        from paper import equity
+        bankroll = equity(db,now)
     checked = executable_entry(quote,now,context,target,tick,rules=rules,
                                model="limit_ioc" if venue_fee is not None else None,venue_fee=venue_fee,
-                               db=db, settings_now=now,tp1=levels.mid)
+                               db=db, settings_now=now,tp1=levels.mid,equity=bankroll)
     if checked.reason != "OK":
         legacy = {"PRICE_OUTSIDE_ZONE":"WAIT_ENTRY_BAND","LOW_RR":"LOW_RR_QUOTE"}
         return skip(checked.reason if rules else legacy.get(checked.reason,checked.reason))

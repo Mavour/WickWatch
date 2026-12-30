@@ -25,7 +25,7 @@ Jalankan sebagai satu blok. Jika ada kesalahan, jangan lanjut ke restart. Simpan
   set -eu
   cd ~/futures/WickWatch
   test "$(git branch --show-current)" = main
-  test -z "$(git status --porcelain)"
+  test -z "$(git status --porcelain --untracked-files=no)"
   test -f telegram.sqlite
   umask 077
   mkdir -p "$HOME/wickwatch-backups"
