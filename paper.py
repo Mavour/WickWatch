@@ -66,6 +66,19 @@ def fill(db, key, kind, stamp, price, qty, fee, funding, pnl):
                (key, kind, stamp, *map(str, (price, qty, fee, funding, pnl))))
 
 
+def fill_notice(db,key,event,now,note):
+    kind, _, partial = event.partition(":")
+    if kind not in {"FILLED","TP1","TP2","SL"}:
+        return {}
+    fill_row = db.execute("SELECT price,qty,pnl FROM paper_fills WHERE trade_id=? AND kind=? AND stamp=?",
+                          (key,"ENTRY" if kind=="FILLED" else kind,now)).fetchone()
+    if not fill_row:
+        return {}
+    price,qty,net = fill_row
+    return dict(fill_price=price,fill_qty=qty,pnl=net if kind!="FILLED" else None,
+                partial=bool(partial) or "IOC parsial" in note,stamp=now)
+
+
 def balance(db, now=None):
     import settings_store
     capital = settings(db, now)[0]
@@ -145,8 +158,9 @@ class PaperExecution:
                 self._advance(db, row, now, decision, bars, quote, live, rules, emit)
             if rules:
                 daily_blocked(db,now)
-                db.executemany("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",
-                               [(f"paper:{key}:{event}",key,event,note) for key,event,note in events])
+                for key,event,note in events:
+                    signal_queue.notice(db,f"paper:{key}:{event}",key,event,note,
+                                        **fill_notice(db,key,event,now,note))
         return events
 
     def _advance(self, db, row, now, decision, bars, quote, live, rules, emit):

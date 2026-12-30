@@ -47,6 +47,7 @@ REASONS = {
     "LOW_RR": "Jarak ke target atau rasio imbalan belum cukup.",
     "LOW_RR_QUOTE": "R:R dari quote aktual kurang dari 2R.",
     "PRE_ENTRY_SL": "SL tersentuh setelah retest, sebelum entry.",
+    "PRE_ENTRY_SPREAD_HOLD": "Fill ditahan. Bid/ask melewati SL, menunggu konfirmasi harga kontrak.",
     "WEEKLY_REJECTION": "Level minggu lalu masih menahan harga di jalur ke TP1.",
     "DATA_ERROR": "Data Binance gagal dimuat.",
     "DATA_GAP": "Riwayat candle 15m belum lengkap.",

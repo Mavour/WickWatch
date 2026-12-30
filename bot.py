@@ -536,9 +536,10 @@ def daily_summary(db, send):
         deliver(db, key, "\n\n".join(lines), send)
 
 
-def live_bar(symbol, now):
+def live_bar(symbol, now, api=None):
     start = now // STEP * STEP
-    row = market("v1/klines", symbol=symbol, interval="15m", startTime=start*1000, limit=1)[0]
+    params = dict(symbol=symbol,interval="15m",startTime=start*1000,limit=1)
+    row = (api.call("klines",**params) if api else market("v1/klines",**params))[0]
     bar = Bar(start + STEP, *map(D, row[2:5]))
     if row[0] != start*1000 or not 0 < bar.low <= bar.close <= bar.high:
         raise ValueError("Invalid veto candle")
@@ -553,14 +554,14 @@ def assess(symbol, tick, cache, *, structure_only=False):
     if not bars or bars[-1].end != server // STEP * STEP:
         bars = history(symbol, server, cache)
     if structure_only:
-        return server,bars,evaluate(symbol,server,bars,None,tick),None
+        return server,bars,evaluate(symbol,server,bars,None,tick,contract_bars=()),None
     book = market("v1/ticker/bookTicker", symbol=symbol)
     quote = book_quote(book)
     now = market("v1/time")["serverTime"] // 1000
     if abs(now - int(time.time())) > 5:
         return server, [], Decision("CLOCK_SKEW"), None
     decision = evaluate(symbol, now, bars, quote, tick)
-    if decision.message or decision.code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE"):
+    if decision.message or decision.code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE","PRE_ENTRY_SPREAD_HOLD"):
         veto = live_bar(symbol, now)
         current = market("v1/time")["serverTime"] // 1000
         if abs(current - int(time.time())) > 5:
@@ -573,14 +574,10 @@ def assess(symbol, tick, cache, *, structure_only=False):
 
 
 def advance_paper(db, symbol, now, decision, bars, quote, send, live=None):
-    from html import escape
+    from paper import fill_notice
     for key, event, note in paper.advance(db, symbol, now, decision, bars, quote, live):
-        title = {"TP1": "🎯 TP1", "TP2": "🎯 TP2", "SL": "🛑 SL", "FILLED": "🧾 PAPER FILLED",
-                 "MISSED": "🚫 EXPIRED", "CANCELLED": "🚫 INVALIDATED",
-                 "UNVERIFIED": "⚠️ UNVERIFIED"}[event]
-        detail = reporting.trade_detail(db, key)
-        text = f"<b>{title} · {escape(symbol)}</b>\n{escape(note)}\n\n{detail}"
-        deliver(db, f"paper:{key}:{event}", text, send)
+        payload = json.dumps(dict(note=note,**fill_notice(db,key,event,now,note)),default=str)
+        deliver(db,f"paper:{key}:{event}",telegram_dashboard.execution_card(db,key,event,payload,"paper"),send)
 
 
 INVALID_ENTRY = {"TP1_TOUCHED","PRE_ENTRY_SL","LOST_BOUNDARY","RETEST_EXPIRED",
@@ -611,15 +608,9 @@ def run_symbol(db, send, symbol, generation, cache, sizes, split=False):
         last = str(bars[-1].close) if bars else None
         if decision.message and (int(time.time()) - now > 5 or int(time.time()) // STEP > now // STEP):
             decision = Decision("STALE_QUOTE")
-        if decision.setup:
-            confirmed = decision.setup.confirmed
-            if decision.code == "PRE_ENTRY_SL":
-                with db:
-                    db.execute("INSERT OR IGNORE INTO pre_entry_veto VALUES (?,?)", (symbol, confirmed))
-            if decision.message and db.execute(
-                    "SELECT 1 FROM pre_entry_veto WHERE symbol=? AND confirmed=?", (symbol, confirmed)
-            ).fetchone():
-                decision = Decision("PRE_ENTRY_SL", decision.levels, setup=decision.setup)
+        if not split:
+            with db:
+                decision = signal_queue.entry_stop_audit(db,symbol,now,decision,quote,quotes_source="REST")
         if split:
             with db:
                 if bars:
@@ -712,7 +703,7 @@ def next_check(now, code, failures):
     next_close = (now // STEP + 1) * STEP + 6
     if code in UNHEALTHY:
         return min(next_close, now + min(300, 30 * 2**min(failures, 4)))
-    if code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE", "FAILED", "PAPER_TRACKING"):
+    if code in ("WAIT_ENTRY_BAND", "WIDE_SPREAD", "LOW_RR_QUOTE", "PRE_ENTRY_SPREAD_HOLD","FAILED", "PAPER_TRACKING"):
         return min(next_close, now + config.QUOTE_INTERVAL)
     return next_close
 

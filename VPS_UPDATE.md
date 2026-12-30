@@ -63,3 +63,25 @@ pm2 status wickwatch-paper
 Cek /health, /risk, /positions, dan /setting. Pastikan dua proses online, mode PAPER, saldo dan histori sesuai, serta worker menerima quote saat kandidat aktif. Monday multi-setup dan Daily CRT berada di SHADOW. Gunakan /resume untuk melanjutkan forward PAPER setelah pemeriksaan.
 
 Jika worker bermasalah, biarkan entry dijeda. Periksa log lokal dengan pm2 logs wickwatch --lines 40 --nostream dan pm2 logs wickwatch-paper --lines 40 --nostream. Jangan menimpa jurnal berjalan dengan backup lama.
+
+## Audit stop sebelum entry
+
+`PRE_ENTRY_SPREAD_HOLD` menahan fill saat bid/ask melintasi SL. `PRE_ENTRY_SL` membatalkan kandidat setelah high/low perdagangan kontrak menyentuh SL. Ini mengikuti `workingType=CONTRACT_PRICE`. Mark tersimpan sebagai data pembanding. Audit baru mencatat observasi pertama per aset, reclaim, dan jenis keputusan, termasuk timestamp bid/ask, sumber candle, last/mark bila tersedia, serta bukti pemicu. Kartu notifikasi baru membuka catatan lewat tombol **Detail**.
+
+Untuk membaca audit METUSDT dari VPS, jalankan dari direktori WickWatch. Gunakan `telegram-demo.sqlite` jika memeriksa DEMO.
+
+~~~bash
+.venv/bin/python - <<'PY'
+import json
+import sqlite3
+
+with sqlite3.connect("file:telegram.sqlite?mode=ro", uri=True) as db:
+    rows = db.execute("""
+        SELECT datetime(stamp+28800,'unixepoch'), code, payload
+        FROM pre_entry_stop_audit WHERE symbol=?
+        ORDER BY stamp DESC LIMIT 15
+    """, ("METUSDT",))
+    for wita, code, payload in rows:
+        print(wita, "WITA", code, json.dumps(json.loads(payload), ensure_ascii=False))
+PY
+~~~

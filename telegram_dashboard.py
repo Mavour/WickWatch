@@ -4,12 +4,14 @@ from collections import defaultdict
 from datetime import date, datetime, timedelta
 from decimal import Decimal as D
 from html import escape
+import json
 
 from paper import balance, daily_equity_key, ledger
-from reporting import reply, trade_detail
+from reporting import reply, stamp, trade_detail
+from display import REASONS
 import signal_queue
 from strategy import DAY, WITA
-from telegram_cards import Card, MINT, RED
+from telegram_cards import Card, AMBER, MINT, RED
 from settings_menu import View
 from settings_store import PENDING_PROFILE
 
@@ -47,6 +49,85 @@ def card(mode,title,subtitle,rows,buttons,**kwargs):
     text = f"<b>{mode} · {escape(title)}</b>\n{escape(subtitle)}"
     text += "".join(f"\n{escape(k)}  {escape(v)}" for k,v,_ in rows)
     return Card(text,buttons,mode=mode,title=title,subtitle=subtitle,rows=rows,**kwargs)
+
+
+def execution_card(db,key,event,note,venue):
+    name = event.split(":")[0]
+    data = json.loads(note) if note.startswith('{"note":') else {"note":note}
+    detail = db.execute("""SELECT s.symbol,s.side,s.price,s.stop,s.tp1,s.tp2,s.sent_at,t.entry,
+        m.leverage,m.margin FROM paper_signals s LEFT JOIN paper_trades t USING(id)
+        LEFT JOIN paper_margin m USING(id) WHERE s.id=?""",(key,)).fetchone()
+    if detail:
+        symbol,side,reference,stop,tp1,tp2,sent,entry,lev,margin = detail
+    else:
+        symbol,side = data.get("symbol",key.split(":")[0]),data.get("side")
+        stop,tp1,tp2 = (data.get(k) for k in ("stop","tp1","tp2"))
+        reference = sent = entry = lev = margin = None
+    cancelled = name in {"CANCELLED","EXPIRED","MISSED","REJECTED"}
+    estimated = name == "ENTRY_READY" or cancelled
+    if estimated:
+        sizing = signal_queue.get(db,f"signal_sizing:{key}") or signal_queue.get(db,f"venue_sizing:{key}",{})
+        lev,margin = sizing.get("leverage"),sizing.get("margin")
+    if name == "ENTRY_READY":
+        title,status = "SIGNAL","Menunggu fill"
+        entry = None
+    elif name == "FILLED":
+        title,status = "ENTRY / FILLED", "Fill parsial · sisa IOC batal" if data.get("partial") else "Entry terisi"
+    elif name in {"TP1","TP2","SL"}:
+        title,status = name,"Posisi tersisa" if data.get("partial") else "Exit terisi"
+    elif cancelled:
+        title,status = "CANCELLED","Belum terisi · entry ditutup"
+        entry = None
+    else:
+        title,status = "STATUS",{"BLOCKED":"Entry diblokir","PROTECTED":"SL dan target tercatat",
+                                 "CLOSED":"Posisi ditutup terverifikasi",
+                                 "UNVERIFIED":"Fill perlu diverifikasi"}.get(name,name)
+    direction = {1:"LONG",-1:"SHORT"}.get(side,"")
+    rows = [("Status",status,AMBER if cancelled or name in {"BLOCKED","UNVERIFIED"} else None)]
+    if name in {"FILLED","TP1","TP2","SL"} and data.get("fill_price") is not None:
+        rows += [row("Harga fill",price(data["fill_price"])),row("Qty fill",price(data["fill_qty"]))]
+    if entry is not None and name != "FILLED":
+        rows.append(row("Harga entry",price(entry)))
+    elif reference is not None and name != "FILLED":
+        rows.append(row("Acuan sinyal",price(reference)))
+    if stop is not None:
+        rows += [row("SL",price(stop)),row("TP1 / TP2",f"{price(tp1)} / {price(tp2)}")]
+    if name == "ENTRY_READY":
+        ready = db.execute("SELECT payload FROM execution_events WHERE signal_id=? AND kind='ENTRY_READY'",
+                           (key,)).fetchone()
+        if ready:
+            setup = json.loads(ready[0])
+            rows += [row("Zona entry",f"{price(setup['entry_min'])} - {price(setup['entry_max'])}"),
+                     row("R:R TP2 net estimasi",f"{D(setup['rr_net']):.2f}R"),
+                     row("Valid sampai",stamp(setup["valid_until"]))]
+    if lev is not None or margin is not None:
+        rows += [row("Leverage"+(" estimasi" if estimated else ""),f"CROSS {lev}x" if lev else "N/A"),
+                 row("Margin estimasi USDT" if estimated else "Margin awal USDT",fmt(margin))]
+    if name in {"TP1","TP2","SL"} and data.get("pnl") is not None:
+        rows.append(pnl("P&L net fill USDT",D(data["pnl"])))
+    if cancelled or name in {"BLOCKED","UNVERIFIED"}:
+        reason = {
+            "PRE_ENTRY_SL":"Harga kontrak menyentuh SL",
+            "Entry window ended":"Jendela entry sudah berakhir",
+            "IOC_NO_FILL":"IOC berakhir tanpa fill",
+            "CRT_LEVELS_CHANGED":"Level berubah sejak sinyal",
+            "LIVE_CANDLE_VETO":"Harga kontrak menyentuh TP1",
+            "SIGNAL_BEFORE_ACTIVATION":"Sinyal mendahului aktivasi DEMO",
+            "SL_UNCONFIRMED":"Exchange belum mengonfirmasi SL",
+            "DAILY_LOSS":"Batas rugi harian tercapai",
+        }.get(data["note"],REASONS.get(data["note"],data["note"]))
+        rows.append(("Alasan",reason,AMBER))
+    mode = f"{venue.upper()} MODE"
+    view = card(mode,title,f"{symbol} {direction}  ·  {stamp(data.get('stamp') or sent)}",
+                rows,[[("Detail",f"ui:trade {key}"),*HOME]])
+    if cancelled:
+        view.caption += "\n"+reason
+    elif name == "ENTRY_READY" and note.startswith("["):
+        # Preserve setup rationale in the photo caption and text fallback.
+        rationale = next((line for line in note.splitlines() if line.startswith("Sweep ")),None)
+        if rationale:
+            view.caption += "\n"+rationale
+    return view
 
 
 def nav(command,index,count,label="Refresh"):

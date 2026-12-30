@@ -8,6 +8,7 @@ from risk import executable_entry, net_rr
 WITA = timezone(timedelta(hours=8))
 STEP, DAY = 900, 86400
 WEEK = DAY * 7
+SL_WORKING_TYPE = "CONTRACT_PRICE"
 
 
 class Bar(NamedTuple):
@@ -52,6 +53,30 @@ class Decision(NamedTuple):
     levels: Levels | None = None
     message: str = ""
     setup: Setup | None = None
+    stop_evidence: dict | None = None
+
+
+def pre_entry_stop(setup, now, quote, contract_bars, max_age=3):
+    """Contract trades invalidate; an executable side outside SL only holds entry."""
+    evidence = None
+    for source, bar in contract_bars:
+        if bar.end-STEP < setup.retest or bar.end-STEP > now:
+            continue
+        if not 0 < bar.low <= bar.high:
+            continue
+        trigger = bar.low if setup.side == 1 else bar.high
+        if source != "CONTRACT_AGG_TRADE" or evidence is None or evidence["candle_end"] != bar.end:
+            evidence = dict(candle_source=source,candle_start=bar.end-STEP,candle_end=bar.end,
+                            high=bar.high,low=bar.low,contract_snapshot=bar.close)
+        if setup.side*(trigger-setup.stop) <= 0:
+            return "PRE_ENTRY_SL",dict(evidence,source=source,trigger=trigger)
+    if (quote and 0 <= now-quote.time <= max_age and quote.time >= setup.retest
+            and 0 < quote.bid <= quote.ask):
+        exit_quote = quote.bid if setup.side == 1 else quote.ask
+        if setup.side*(exit_quote-setup.stop) <= 0:
+            return "PRE_ENTRY_SPREAD_HOLD",dict(evidence or {},source="BOOK_BID" if setup.side==1 else "BOOK_ASK",
+                                                trigger=exit_quote)
+    return None,None
 
 
 def monday(now):
@@ -96,7 +121,7 @@ def rejected(bars, level, side):
 
 
 def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_fee=None, db=None,
-             daily=False):
+             daily=False, contract_bars=None):
     local = datetime.fromtimestamp(now, WITA)
     week = monday(now)
     bars = [b for b in candles if b.end <= now]
@@ -155,12 +180,13 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
     stop = (extreme / tick).to_integral_value(rounding=rounding) * tick - side * tick
     context = context._replace(stop=stop, expires=retest.end + cfg.ENTRY_SECONDS,
                                retest=retest.end, entry_min=lo, entry_max=hi)
-    subsequent = [b for b in after if b.end > retest.end] + ([live] if live else [])
-    exit_quote = (quote.bid if long else quote.ask) if quote else None
-    if (quote and 0 <= now-quote.time <= (3 if rules else cfg.QUOTE_MAX_SECONDS)
-            and (not rules or quote.time > retest.end) and side*(exit_quote-stop) <= 0) or any(
-            b.low <= stop if long else b.high >= stop for b in subsequent):
-        return skip("PRE_ENTRY_SL")
+    if contract_bars is None:
+        contract_bars = [("CONTRACT_KLINE_CLOSED",b) for b in after if b.end > retest.end]
+        if live:
+            contract_bars.append(("CONTRACT_KLINE_LIVE",live))
+    code,evidence = pre_entry_stop(context,now,quote,contract_bars,3 if rules else cfg.QUOTE_MAX_SECONDS)
+    if code:
+        return skip(code)._replace(stop_evidence=evidence)
     entry = min(hi, max(lo, price))
     risk, reward = side * (entry - stop), side * (target - entry)
     best = lo if long else hi
@@ -203,7 +229,7 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
         f"Sweep {extreme:f} | Reclaim 4H di {edge:f}\n"
         f"Retest 15m: {datetime.fromtimestamp(retest.end, WITA):%d/%m %H:%M} WITA\n\n"
         f"Batal sebelum entry jika:\n"
-        f"- Quote keluar zona, TP1 atau SL tersentuh\n"
+        f"- Kontrak menyentuh TP1 atau SL. Quote keluar zona menahan fill.\n"
         f"- Close 15m {'di bawah' if long else 'di atas'} {edge:f}\n"
         f"- Lewat {expiry:%d/%m %H:%M} WITA\n\n"
         f"Quote acuan, fill tidak dijamin. Jangan kejar harga di luar zona.\n"

@@ -23,6 +23,9 @@ CREATE TABLE IF NOT EXISTS entry_rejections(
  seq INTEGER PRIMARY KEY, id TEXT NOT NULL, stamp INTEGER NOT NULL,
  quote_id INTEGER NOT NULL, reason TEXT NOT NULL, UNIQUE(id,stamp,quote_id,reason));
 CREATE INDEX IF NOT EXISTS entry_rejections_id ON entry_rejections(id,seq DESC);
+CREATE TABLE IF NOT EXISTS pre_entry_stop_audit(
+ symbol TEXT NOT NULL, reclaim INTEGER NOT NULL, code TEXT NOT NULL, stamp INTEGER NOT NULL,
+ payload TEXT NOT NULL, PRIMARY KEY(symbol,reclaim,code));
 CREATE TABLE IF NOT EXISTS crt_shadow(
  id TEXT PRIMARY KEY, symbol TEXT NOT NULL, policy TEXT NOT NULL, reclaim INTEGER NOT NULL,
  first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, code TEXT NOT NULL, executable_at INTEGER,
@@ -42,6 +45,38 @@ def put(db, signal_id, symbol, kind, data, now):
 def reject(db, key, now, reason, quote=None):
     db.execute("INSERT OR IGNORE INTO entry_rejections(id,stamp,quote_id,reason) VALUES (?,?,?,?)",
                (key,now,getattr(quote,"sequence",0) or getattr(quote,"time",0),reason))
+
+
+def notice(db, ident, trade, event, note, **data):
+    body = json.dumps(dict(note=note,**data),default=str) if data else note
+    db.execute("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",
+               (ident,trade,event,body))
+
+
+def entry_stop_audit(db, symbol, now, decision, quote, *, market_data=None, quotes_source=None):
+    from strategy import Decision, SL_WORKING_TYPE
+    setup = decision.setup
+    if not setup:
+        return decision
+    if decision.stop_evidence and db.execute(
+            "SELECT 1 FROM paper_signals JOIN paper_trades USING(id) WHERE symbol=? AND confirmed=? "
+            "AND status IN ('OPEN','TP1_PARTIAL')",(symbol,setup.confirmed)).fetchone():
+        return decision
+    if decision.stop_evidence:
+        data = dict(decision.stop_evidence,working_type=SL_WORKING_TYPE,side=setup.side,stop=setup.stop,
+                    retest=setup.retest,bid=quote.bid if quote else None,ask=quote.ask if quote else None,
+                    book_time=quote.time if quote else None,book_source=quotes_source,
+                    last=None,last_time_ms=None,last_source=None,mark=None,mark_time_ms=None,mark_source=None)
+        data.update(market_data or {})
+        if data["source"]=="CONTRACT_AGG_TRADE" and data["candle_start"]==data.get("agg_candle_start"):
+            data["trigger_time_ms"] = data.get("agg_low_time_ms" if setup.side==1 else "agg_high_time_ms")
+        db.execute("INSERT OR IGNORE INTO pre_entry_stop_audit VALUES (?,?,?,?,?)",
+                   (symbol,setup.confirmed,decision.code,now,json.dumps(data,default=str)))
+    if decision.code != "PRE_ENTRY_SL" and db.execute(
+            "SELECT 1 FROM pre_entry_stop_audit WHERE symbol=? AND reclaim=? AND code='PRE_ENTRY_SL'",
+            (symbol,setup.confirmed)).fetchone():
+        return Decision("PRE_ENTRY_SL",decision.levels,setup=setup)
+    return decision
 
 
 def observe_crt(db, symbol, now, bars, book, tick, *, live=None, rules=None, baseline=None):
@@ -104,7 +139,7 @@ class SignalPublisher:
         return put(db, key, symbol, "ENTRY_READY", event, now)
 
 
-def publish(db, key, symbol, now, decision, venue_fee=None, *, notify=True):
+def publish(db, key, symbol, now, decision, venue_fee=None, *, notify=True, sizing=None):
     if db.execute("SELECT 1 FROM paper_signals WHERE id=? UNION ALL "
                   "SELECT 1 FROM deliveries WHERE id=?",(key,key)).fetchone():
         return False
@@ -114,6 +149,8 @@ def publish(db, key, symbol, now, decision, venue_fee=None, *, notify=True):
                (key,symbol,now,decision.code,decision.setup.confirmed))
     db.execute("INSERT INTO execution_notices(id,trade_id,event,note,done) VALUES (?,?,'ENTRY_READY',?,?)",
                (key,key,decision.message,int(not notify)))
+    if sizing:
+        set_value(db,f"signal_sizing:{key}",sizing)
     db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
     return True
 

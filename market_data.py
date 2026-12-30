@@ -1,7 +1,9 @@
 """Decode public Binance USDⓈ-M data independently of transport and strategy."""
 
 from decimal import Decimal as D, InvalidOperation
+from http.client import HTTPException
 
+from binance_futures import BinanceError
 from strategy import Bar, Quote, STEP
 
 
@@ -42,3 +44,21 @@ def closed_bar(row):
 
 def book_quote(book):
     return Quote(D(book["bidPrice"]), D(book["askPrice"]), book["time"]//1000)
+
+
+def stop_observations(fetch, symbol, last=None):
+    """Best-effort diagnostics. Neither mark nor a ticker snapshot supplies stop proof."""
+    data = dict(last=None,last_time_ms=None,last_source=None,mark=None,mark_time_ms=None,mark_source=None)
+    if last:
+        data.update(last=last[0],last_time_ms=last[1],last_source="WS_AGG_TRADE")
+    for name, endpoint, field in (("last","ticker","price"),("mark","funding","markPrice")):
+        if name == "last" and last:
+            continue
+        try:
+            item = fetch(endpoint,symbol=symbol)
+            price = optional_value(item[field])
+            if price and int(item["time"]) > 0:
+                data.update({name:price,f"{name}_time_ms":int(item["time"]),f"{name}_source":"REST"})
+        except (BinanceError,OSError,HTTPException,KeyError,TypeError,ValueError):
+            continue
+    return data

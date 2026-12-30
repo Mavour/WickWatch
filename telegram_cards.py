@@ -4,7 +4,7 @@ from io import BytesIO
 from settings_menu import View
 
 BG, PANEL, FG, MUTED = "#14191e", "#202830", "#f2f6f7", "#a6b4be"
-MINT, RED = "#75f0c0", "#ff818a"
+MINT, RED, AMBER = "#75f0c0", "#ff818a", "#ffc575"
 WIDTH = 720
 
 

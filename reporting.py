@@ -4,11 +4,12 @@ from collections import Counter
 from datetime import datetime
 from decimal import Decimal as D
 from html import escape
+import json
 
 from paper import balance, daily_equity_key, equity, ledger
 from risk import MARGIN_FRACTION, STOP_STRESS, limits, settings
 import signal_queue
-from strategy import DAY, WITA
+from strategy import DAY, WEEK, WITA
 
 
 def stamp(value):
@@ -25,10 +26,26 @@ def trade_detail(db, key):
     row = db.execute("""SELECT symbol,side,sent_at,price,stop,tp1,tp2,status,entry,filled_at,
                      closed_at,risk,reason FROM paper_signals JOIN paper_trades USING(id)
                      WHERE id=?""", (key,)).fetchone()
+    week = key.rsplit(":",1)[-1]
+    week = int(week) if week.isdecimal() and len(week)<=11 else 0
+    incident = db.execute("SELECT a.code,a.stamp,a.payload FROM pre_entry_stop_audit a "
+                          "LEFT JOIN paper_signals s ON s.id=? "
+                          "WHERE a.symbol=COALESCE(s.symbol,?) AND (a.reclaim=s.confirmed OR "
+                          "(s.id IS NULL AND a.reclaim>=? AND a.reclaim<?)) "
+                          "ORDER BY a.stamp DESC LIMIT 1",(key,key.split(":")[0],week,week+WEEK)).fetchone()
+    stop_note = ""
+    if incident:
+        code,at,payload = incident
+        data = json.loads(payload)
+        stop_note = (f"\nAudit {escape(code)} · {stamp(at)} · {escape(data['source'])}"
+                     f"\nBid/ask {number(data.get('bid'))} / {number(data.get('ask'))}"
+                     f" · Last/mark {number(data.get('last'))} / {number(data.get('mark'))}"
+                     f"\nHigh/low {number(data.get('high'))} / {number(data.get('low'))}"
+                     f" · SL {number(data.get('stop'))} ({escape(data['working_type'])})")
     if not row:
         if rejection:
             return (f"<b>{signal_queue.get(db,'venue',['paper'])[0].upper()} MODE · {escape(key)}</b>\n"
-                    f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}")
+                    f"Penolakan terakhir {stamp(rejection[0])} · {escape(rejection[1])}"+stop_note)
         return "Trade tidak ditemukan. Lihat /trades."
     symbol, side, sent, signal, stop, tp1, tp2, state, entry, filled, closed, risk, reason = row
     direction = {1: "LONG", -1: "SHORT"}.get(side, "—")
@@ -45,7 +62,6 @@ def trade_detail(db, key):
     atr = db.execute("SELECT policy,snapshot FROM atr_audit WHERE signal_id=? "
                      "ORDER BY stamp DESC,rowid DESC LIMIT 1",(key,)).fetchone()
     if atr:
-        import json
         info = json.loads(atr[1])
         value = info.get(info["timeframe"])
         suffix = f" · SL {D(value['sl_atr']):.2f} ATR" if value else ""
@@ -69,7 +85,7 @@ def trade_detail(db, key):
         for kind, at, price, qty, fee, funding in fills[-12:]:
             lines.append(f"{stamp(at)} · {kind} · {number(price)} × {number(qty)}"
                          f" · fee {D(fee):.4f} · funding {D(funding):+.4f} USDT")
-    return "\n".join(lines)
+    return "\n".join(lines)+stop_note
 
 
 def metrics(db, rows):

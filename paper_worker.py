@@ -1,7 +1,6 @@
 """Separate PM2 consumer for the existing WickWatch journal."""
 
 import argparse
-from html import escape
 import threading
 import time
 
@@ -12,20 +11,31 @@ from binance_futures import BinanceError, FuturesREST
 from binance_execution import BinanceExecution, SCHEMA as VENUE_SCHEMA
 from venue_stream import AccountStream
 from paper import PaperExecution, daily_blocked, entry_budget, equity
+from market_data import stop_observations
 from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
 import signal_queue
 import settings_store
 import atr_guard
 import context_log
-from strategy import STEP, Decision, evaluate, monday
+from strategy import STEP, evaluate, monday
+
+
+def stop_context(symbol,api,last,wick_times):
+    routes = {"ticker":"v2/ticker/price","funding":"v1/premiumIndex"}
+    fetch = api.call if api else lambda endpoint,**params: bot.market(routes[endpoint],**params)
+    data = stop_observations(fetch,symbol,last)
+    if wick_times:
+        slot,low_at,high_at = wick_times
+        data.update(agg_candle_start=slot*STEP,agg_low_time_ms=low_at,agg_high_time_ms=high_at)
+    return data
 
 
 def snapshot(symbol, rules, feed, now, cache, current=None, api=None):
     closed = cache.get(symbol)
     if not closed or closed[-1].end != now//STEP*STEP:
         closed = bot.history(symbol,now,cache)
-    live = current if current is not None else bot.live_bar(symbol,now)
+    live = current if current is not None else (bot.live_bar(symbol,now,api) if api else bot.live_bar(symbol,now))
     book = feed.quote(symbol,now)
     source = "WS"
     if book is None:
@@ -35,21 +45,27 @@ def snapshot(symbol, rules, feed, now, cache, current=None, api=None):
     return closed, live, book, source
 
 
-def process(db, symbol, rules, now, bars, live, book, execution):
+def process(db, symbol, rules, now, bars, live, book, execution, *, contract_bars=None,
+            quotes_source=None, stop_market_data=None):
     mode = getattr(execution,"mode",None)
     decision = evaluate(symbol,now,bars,book,rules.tick,live=live,rules=rules,
-                        venue_fee=mode.fee if mode else None, db=None if mode else db)
+                        venue_fee=mode.fee if mode else None, db=None if mode else db,
+                        contract_bars=contract_bars)
     key = f"{symbol}:{monday(now)}"
+    diagnostics = None
+    if decision.stop_evidence and stop_market_data and not db.execute(
+            "SELECT 1 FROM paper_signals JOIN paper_trades USING(id) WHERE symbol=? "
+            "AND status IN ('OPEN','TP1_PARTIAL')",(symbol,)).fetchone() and not db.execute(
+            "SELECT 1 FROM pre_entry_stop_audit WHERE symbol=? AND reclaim=? AND code=?",
+            (symbol,decision.setup.confirmed,decision.code)).fetchone():
+        diagnostics = stop_market_data()
     with db:
         db.execute("BEGIN IMMEDIATE")
+        decision = signal_queue.entry_stop_audit(db,symbol,now,decision,book,market_data=diagnostics,
+                                                 quotes_source=quotes_source)
         signal_queue.observe_crt(db,symbol,now,bars,book,rules.tick,live=live,rules=rules,baseline=decision)
         candidate = db.execute("SELECT reclaim,retest,expires FROM entry_candidates "
                                "JOIN watchlist USING(symbol) WHERE id=?",(key,)).fetchone()
-        if decision.setup and decision.code == "PRE_ENTRY_SL":
-            db.execute("INSERT OR IGNORE INTO pre_entry_veto VALUES (?,?)",(symbol,decision.setup.confirmed))
-        if decision.setup and db.execute("SELECT 1 FROM pre_entry_veto WHERE symbol=? AND confirmed=?",
-                                         (symbol,decision.setup.confirmed)).fetchone():
-            decision = Decision("PRE_ENTRY_SL",decision.levels,setup=decision.setup)
         if candidate:
             promote(db,key,symbol,now,book,rules,decision,candidate,mode,bars)
         signal_queue.validation_event(db,symbol,now,decision,bot.INVALID_ENTRY)
@@ -62,6 +78,10 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
     setup = decision.setup
     if now > expires or (setup and setup.confirmed != reclaim) or decision.code in bot.INVALID_ENTRY:
         signal_queue.reject(db,key,now,"EXPIRED" if now > expires else decision.code,book)
+        if now <= expires and decision.code == "PRE_ENTRY_SL" and setup.confirmed == reclaim:
+            signal_queue.notice(db,f"candidate:{key}:{reclaim}:CANCELLED",key,"CANCELLED","PRE_ENTRY_SL",
+                                symbol=symbol,side=setup.side,stop=setup.stop,tp1=decision.levels.mid,
+                                tp2=decision.levels.high if setup.side==1 else decision.levels.low)
         db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
     if not decision.message or setup.retest != retest:
@@ -101,7 +121,8 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
     else:
         note += (f"\nEstimasi {check.margin_mode} {check.leverage}× · margin {check.margin:.4f} USDT"
                  f" · risiko stres {check.quantity*check.loss_per_unit:.4f} USDT")
-        signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note))
+        signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note),
+                             sizing=dict(leverage=check.leverage,margin=check.margin))
     db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
 
 
@@ -115,13 +136,7 @@ def add_atr_note(decision,note):
 def flush_notices(db, send, mode="paper"):
     for key, trade, event, note in db.execute(
             "SELECT id,trade_id,event,note FROM execution_notices WHERE done=0 ORDER BY rowid LIMIT 10").fetchall():
-        if event == "ENTRY_READY":
-            bot.deliver(db,key,note,send)
-        else:
-            name = event.split(":")[0]
-            icon = {"TP1":"🎯","TP2":"🎯","SL":"🛑","FILLED":"🧾"}.get(name,"⚠️")
-            detail = bot.reporting.trade_detail(db,trade)
-            bot.deliver(db,key,f"<b>{icon} {mode.upper()} MODE · {name}</b>\n{escape(note)}\n\n{detail}",send)
+        bot.deliver(db,key,bot.telegram_dashboard.execution_card(db,trade,event,note,mode),send)
         with db:
             db.execute("UPDATE execution_notices SET done=1 WHERE id=?",(key,))
 
@@ -129,7 +144,7 @@ def flush_notices(db, send, mode="paper"):
 def run(db, feed, execution=None, api=None):
     execution = execution or PaperExecution()
     rules, cache, refresh, sync_at, offset, equity_at = {}, {}, 0, 0, 0, 0
-    due, seen, current, reconciliation = {}, {}, {}, {}
+    due, current, reconciliation = {}, {}, {}
     while True:
         wall = time.time()
         now = int(wall+offset)
@@ -145,7 +160,7 @@ def run(db, feed, execution=None, api=None):
             "UNION SELECT symbol FROM crt_shadow JOIN watchlist USING(symbol) "
             "WHERE policy IN ('daily','multi') AND executable_at IS NULL AND expires>=? "
             "AND code IN ('WAIT_EXECUTABLE','STALE_QUOTE','QUOTE_BEFORE_RETEST','PRICE_OUTSIDE_ZONE',"
-            "'WIDE_SPREAD','LOW_RR','LOW_DEPTH','MIN_NOTIONAL','SLIPPAGE_OUTSIDE_ZONE')",(now,))]
+            "'WIDE_SPREAD','LOW_RR','LOW_DEPTH','MIN_NOTIONAL','SLIPPAGE_OUTSIDE_ZONE','PRE_ENTRY_SPREAD_HOLD')",(now,))]
         feed.subscribe(symbols)
         health = signal_queue.get(db,"health",{})
         health.update(worker=int(wall), ws=feed.connected.copy(),
@@ -181,8 +196,6 @@ def run(db, feed, execution=None, api=None):
                 try:
                     estimate = int(time.time()+offset)
                     incoming = feed.quote(symbol,estimate)
-                    if incoming and seen.get(symbol) == incoming:
-                        continue
                     due[symbol] = wall+(0.25 if incoming else 2)
                     saved = current.get(symbol)
                     reusable = (saved and saved[1].end == (estimate//STEP+1)*STEP
@@ -195,11 +208,18 @@ def run(db, feed, execution=None, api=None):
                     if now//STEP != estimate//STEP:
                         continue
                     # Trades supplement the live candle veto. REST still covers disconnects.
-                    wick = feed.trade_wicks.get(symbol)
+                    contracts_seen = ([] if api else [("CONTRACT_KLINE_CLOSED",b) for b in bars
+                                                      if b.end>now-8*STEP])
+                    contracts_seen.append(("CONTRACT_KLINE_LIVE",live))
+                    with feed.lock:
+                        wick = feed.trade_wicks.get(symbol)
+                        wick_times = feed.trade_wick_times.get(symbol)
+                        last = feed.last_prices.get(symbol)
                     if wick and wick[0] == now//STEP:
+                        contracts_seen.append(("CONTRACT_AGG_TRADE",live._replace(low=wick[1],high=wick[2],close=None)))
                         live = live._replace(low=min(live.low,wick[1]),high=max(live.high,wick[2]))
-                    process(db,symbol,rules[symbol],now,bars,live,book,execution)
-                    seen[symbol] = book if source == "WS" else None
+                    process(db,symbol,rules[symbol],now,bars,live,book,execution,contract_bars=contracts_seen,
+                            quotes_source=source,stop_market_data=lambda: stop_context(symbol,api,last,wick_times))
                     health.update(source=source,last_quote=book.time)
                 except (*bot.DATA_ERRORS, BinanceError) as exc:
                     due[symbol] = wall+10

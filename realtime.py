@@ -69,6 +69,8 @@ class PublicFeed:
         self.books = {}
         self.trades = {}
         self.trade_wicks = {}
+        self.trade_wick_times = {}
+        self.last_prices = {}
         self.connected = {"public": False, "market": False}
         self.stop = threading.Event()
         self.changed = threading.Event()
@@ -91,10 +93,15 @@ class PublicFeed:
             elif item.get("e") == "aggTrade" and item["T"] >= self.trades.get(symbol,0):
                 self.trades[symbol] = item["T"]
                 price = D(item["p"])
+                self.last_prices[symbol] = price,item["T"]
                 slot = item["T"]//900000
                 old = self.trade_wicks.get(symbol)
                 low, high = old[1:] if old and old[0] == slot else (price,price)
+                times = self.trade_wick_times.get(symbol)
+                low_at,high_at = times[1:] if times and times[0]==slot else (item["T"],item["T"])
                 self.trade_wicks[symbol] = slot, min(low,price), max(high,price)
+                self.trade_wick_times[symbol] = (slot,item["T"] if price<low else low_at,
+                                                 item["T"] if price>high else high_at)
 
     def quote(self, symbol, now):
         with self.lock:
@@ -130,4 +137,6 @@ class PublicFeed:
                     else:
                         self.trades.clear()
                         self.trade_wicks.clear()
+                        self.trade_wick_times.clear()
+                        self.last_prices.clear()
             self.stop.wait(2)

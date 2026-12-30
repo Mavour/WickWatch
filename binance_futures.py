@@ -24,6 +24,7 @@ class NoRedirect(HTTPRedirectHandler):
 ENDPOINTS = {
     "time": ("GET","/fapi/v1/time","public"),
     "book": ("GET","/fapi/v1/ticker/bookTicker","public"),
+    "ticker": ("GET","/fapi/v2/ticker/price","public"),
     "info": ("GET","/fapi/v1/exchangeInfo","public"),
     "klines": ("GET","/fapi/v1/klines","public"),
     "account": ("GET","/fapi/v3/account","signed"),

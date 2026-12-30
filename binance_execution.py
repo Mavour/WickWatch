@@ -7,10 +7,11 @@ import json
 import time
 
 from binance_futures import BinanceError
+from market_data import stop_observations
 from realtime import parse_book
 from risk import STOP_STRESS, _buffer_ok, adjusted, executable_entry, quantize_step
 import signal_queue
-from strategy import STEP, WITA
+from strategy import Bar, SL_WORKING_TYPE, STEP, WITA, pre_entry_stop
 
 
 SCHEMA = """
@@ -50,9 +51,8 @@ class BinanceExecution:
     def accept(self, db, key, symbol, now, decision):
         return signal_queue.publish(db,key,symbol,now,decision,venue_fee=self.mode.fee)
 
-    def notice(self, db, key, event, note):
-        db.execute("INSERT OR IGNORE INTO execution_notices(id,trade_id,event,note) VALUES (?,?,?,?)",
-                   (f"venue:{key}:{event}",key,event,note))
+    def notice(self, db, key, event, note, **data):
+        signal_queue.notice(db,f"venue:{key}:{event}",key,event,note,**data)
 
     def block(self, db, key, now, reason):
         reason = str(reason)
@@ -249,12 +249,34 @@ class BinanceExecution:
                 raise BinanceError("TAKER_FEE_LIMIT")
             # The worker quote must still be fresh after account checks. Revalidate the venue book.
             candle_start = now//STEP*STEP
-            veto = self.api.call("klines",symbol=symbol,interval="15m",startTime=candle_start*1000,limit=1)[0]
+            first = setup.retest if self.mode.managed else candle_start
+            slots = list(range(first,candle_start+1,STEP))
+            candles = self.api.call("klines",symbol=symbol,interval="15m",startTime=first*1000,limit=len(slots))
             quote = parse_book(self.api.call("book",symbol=symbol))
             now = int(self.clock())
-            if (veto[0] != candle_start*1000 or now//STEP*STEP != candle_start
-                    or (D(veto[3]) <= setup.stop or D(veto[2]) >= D(original["tp1"]) if side==1
-                        else D(veto[2]) >= setup.stop or D(veto[3]) <= D(original["tp1"]))):
+            if ([row[0] for row in candles] != [slot*1000 for slot in slots]
+                    or now//STEP*STEP != candle_start):
+                with db:
+                    signal_queue.reject(db,key,now,"CONTRACT_CANDLE_UNSYNCED",quote)
+                return []
+            contract_bars = [("VENUE_CONTRACT_KLINE", Bar(slot+STEP,D(row[2]),D(row[3]),
+                              D(row[4]) if len(row)>4 else None)) for slot,row in zip(slots,candles)]
+            if any(not 0 < bar.low <= bar.high for _,bar in contract_bars):
+                raise BinanceError("VENUE_DATA_INVALID")
+            stop_code, evidence = pre_entry_stop(setup,now,quote,contract_bars)
+            if stop_code:
+                snapshot = (stop_observations(self.api.call,symbol) if self.mode.managed and not db.execute(
+                    "SELECT 1 FROM pre_entry_stop_audit WHERE symbol=? AND reclaim=? AND code=?",
+                    (symbol,setup.confirmed,stop_code)).fetchone() else None)
+                with db:
+                    signal_queue.entry_stop_audit(db,symbol,now,decision._replace(code=stop_code,stop_evidence=evidence),
+                                                  quote,market_data=snapshot,quotes_source="VENUE_REST")
+                    signal_queue.reject(db,key,now,stop_code,quote)
+                    if stop_code == "PRE_ENTRY_SL":
+                        signal_queue.terminate_pending(db,key,"CANCELLED",now,stop_code)
+                return []
+            if any((bar.high >= D(original["tp1"]) if side==1 else bar.low <= D(original["tp1"]))
+                   for _,bar in contract_bars):
                 with db:
                     signal_queue.reject(db,key,now,"LIVE_CANDLE_VETO",quote)
                     signal_queue.terminate_pending(db,key,"CANCELLED",now,"LIVE_CANDLE_VETO")
@@ -264,8 +286,7 @@ class BinanceExecution:
                                        venue_risk=venue_risk,tp1=D(original["tp1"]),
                                        equity=budget/self.mode.risk)
             exit_quote = quote.bid if side == 1 else quote.ask
-            if (checked.reason != "OK" or side*(exit_quote-setup.stop)<=0
-                    or side*(exit_quote-D(original["tp1"]))>=0):
+            if checked.reason != "OK" or side*(exit_quote-D(original["tp1"]))>=0:
                 with db:
                     signal_queue.reject(db,key,now,checked.reason if checked.reason!="OK" else "EXIT_LEVEL_TOUCHED",quote)
                 return []
@@ -305,7 +326,7 @@ class BinanceExecution:
         qty = D(result["executedQty"])
         stop = D(signal["stop_loss"])
         exit_side = "SELL" if side==1 else "BUY"
-        base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType="CONTRACT_PRICE")
+        base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType=SL_WORKING_TYPE)
         stop_order = dict(base,type="STOP_MARKET",triggerPrice=format(stop,"f"),closePosition="true")
         if result["status"] not in TERMINAL:
             if qty > 0:
@@ -338,6 +359,9 @@ class BinanceExecution:
             if sizing:
                 db.execute("INSERT OR IGNORE INTO paper_margin VALUES (?,?,?,?,?)",
                            (key,sizing["leverage"],str(entry*qty/sizing["leverage"]),str(entry*qty),sizing["liq"]))
+            self.notice(db,key,"FILLED","Fill entry dikonfirmasi Binance.",fill_price=entry,fill_qty=qty,
+                        partial=result["status"] != "FILLED",
+                        stamp=int(result.get("updateTime",now*1000))//1000)
         try:
             protective = self.order(db,key,symbol,"SL",stop_order,now)
             if protective["algoStatus"] not in ("NEW","TRIGGERING","TRIGGERED","FINISHED"):
@@ -417,7 +441,7 @@ class BinanceExecution:
         if remaining <= 0:
             return
         exit_side = "SELL" if side == 1 else "BUY"
-        base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType="CONTRACT_PRICE")
+        base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType=SL_WORKING_TYPE)
         orders = {role:(cid,status) for cid,role,status in db.execute(
             "SELECT client_id,role,status FROM venue_orders WHERE signal_id=?",(key,))}
         if "EMERGENCY" in orders:
@@ -615,14 +639,27 @@ class BinanceExecution:
     def capture(self, db, key, symbol, side, qty, orders, now, *, closed):
         start = db.execute("SELECT sent_at FROM paper_signals WHERE id=?",(key,)).fetchone()[0]
         # Query by order id so a recent unrelated order cannot hide these fills.
+        new_fills = []
         for order_id,role in orders.items():
             for fill in self.api.call("trades",symbol=symbol,orderId=order_id,limit=1000):
-                if str(fill["orderId"]) != order_id:
-                    continue
-                with db:
-                    db.execute("INSERT OR IGNORE INTO venue_fills VALUES (?,?,?,?,?,?,?,?,?,?)",
-                               (symbol,str(fill["id"]),key,role,fill["time"],fill["price"],fill["qty"],
-                                fill["commission"],fill["commissionAsset"],fill["realizedPnl"]))
+                if str(fill["orderId"]) == order_id:
+                    new_fills.append((role,fill))
+        with db:
+            batches = {}
+            for role,fill in new_fills:
+                inserted = db.execute("INSERT OR IGNORE INTO venue_fills VALUES (?,?,?,?,?,?,?,?,?,?)",
+                                      (symbol,str(fill["id"]),key,role,fill["time"],fill["price"],fill["qty"],
+                                       fill["commission"],fill["commissionAsset"],fill["realizedPnl"])).rowcount
+                if inserted and role in {"TP1","TP2","SL"}:
+                    batches.setdefault(role,[]).append(fill)
+            for role,batch in batches.items():
+                size = sum((D(f["qty"]) for f in batch),D(0))
+                price = sum((D(f["price"])*D(f["qty"]) for f in batch),D(0))/size
+                net = (sum((D(f["realizedPnl"])-D(f["commission"]) for f in batch),D(0))
+                       if all(f["commissionAsset"]=="USDT" for f in batch) else None)
+                last = max(batch,key=lambda f:(f["time"],str(f["id"])))
+                self.notice(db,key,f"{role}:{last['id']}","Fill exit dikonfirmasi Binance.",
+                            fill_price=price,fill_qty=size,pnl=net,partial=not closed,stamp=last["time"]//1000)
         fills = db.execute("SELECT role,stamp,price,qty,fee,fee_asset,pnl FROM venue_fills "
                            "WHERE signal_id=? ORDER BY stamp",(key,)).fetchall()
         entries = sum((D(q) for role,_,_,q,*_ in fills if role=="ENTRY"),D(0))
