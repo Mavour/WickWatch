@@ -1,14 +1,14 @@
 ﻿"""Exchange-confirmed execution using the same strategy outbox and isolated journal."""
 
 from datetime import datetime
-from decimal import Decimal as D
+from decimal import Decimal as D, InvalidOperation
 import hashlib
 import json
 import time
 
 from binance_futures import BinanceError
 from realtime import parse_book
-from risk import executable_entry, quantize_step
+from risk import STOP_STRESS, _buffer_ok, adjusted, executable_entry, quantize_step
 import signal_queue
 from strategy import STEP, WITA
 
@@ -29,10 +29,16 @@ CREATE TABLE IF NOT EXISTS venue_funding(
 
 TERMINAL = {"FILLED","CANCELED","EXPIRED","EXPIRED_IN_MATCH","REJECTED"}
 ALGO_TERMINAL = {"CANCELED","EXPIRED","REJECTED","FINISHED"}
+ALGO_ACTIVE = {"NEW","TRIGGERING","TRIGGERED"}
 
 
 def client_id(mode, key, role):
     return "ww-" + hashlib.sha256(f"{mode}:{key}:{role}".encode()).hexdigest()[:27]
+
+
+def split_targets(qty, step):
+    first = quantize_step(qty/2, step)
+    return first, qty-first
 
 
 class BinanceExecution:
@@ -59,6 +65,7 @@ class BinanceExecution:
         cfg = self.api.call("config")
         if (cfg.get("canTrade") is not True or cfg.get("dualSidePosition") is not False
                 or cfg.get("multiAssetsMargin") is not False
+                or (self.mode.managed and cfg.get("uid") is None)
                 or (cfg.get("uid") is not None and str(cfg["uid"]) != self.mode.account)):
             raise BinanceError("ACCOUNT_CONFIG")
         if self.mode.name == "live" and time.monotonic() >= self.permission_check:
@@ -88,6 +95,8 @@ class BinanceExecution:
         return account, positions, regular, algos
 
     def order(self, db, key, symbol, role, params, now, *, replace_missing=False):
+        if self.mode.name == "live":
+            raise BinanceError("LIVE_LOCKED")
         algo = role in ("SL","TP1","TP2")
         cid = client_id(self.mode.name,key,role)
         with db:
@@ -141,19 +150,36 @@ class BinanceExecution:
                        (data[status_key],str(data[id_key]),json.dumps(data),cid))
         return data
 
-    def budget(self, db, account, now):
+    def budget(self, db, account, now, *, enforce=True):
         asset = next(a for a in account["assets"] if a["asset"] == "USDT")
         equity = D(asset["marginBalance"])
         available = D(asset["availableBalance"])
-        today = datetime.fromtimestamp(now,WITA).date().isoformat()
+        local = datetime.fromtimestamp(now,WITA)
+        today = local.date().isoformat()
         key = f"venue_equity:{today}"
+        flow = D(0)
+        if self.mode.managed:
+            start = int(local.replace(hour=0,minute=0,second=0,microsecond=0).timestamp())
+            events = self.api.call("income",startTime=start*1000,limit=1000)
+            if len(events) >= 1000:
+                raise BinanceError("CASHFLOW_HISTORY_INCOMPLETE")
+            transfers = {"TRANSFER","CROSS_COLLATERAL_TRANSFER","INTERNAL_TRANSFER","AUTO_EXCHANGE",
+                         "DEPOSIT","WITHDRAW","WELCOME_BONUS"}
+            flow = sum((D(e["income"]) for e in events if e["asset"] == "USDT"
+                        and e["incomeType"] in transfers),D(0))
         with db:
             initial = D(signal_queue.get(db,key,str(equity)))
             signal_queue.set_value(db,key,initial)
-            if equity <= initial*(1-self.mode.daily_loss):
+            flow_key = f"{key}:cashflow"
+            initial_flow = D(signal_queue.get(db,flow_key,str(flow)))
+            signal_queue.set_value(db,flow_key,initial_flow)
+            # External transfers should move the comparison equity without changing the day's loss allowance.
+            if equity <= 0 or initial+flow-initial_flow-equity >= abs(initial)*self.mode.daily_loss:
                 signal_queue.set_value(db,"venue_daily_kill",today)
-            signal_queue.set_value(db,"venue_balance",{"equity":equity,"available":available,"stamp":now})
-        if signal_queue.get(db,"venue_daily_kill") == today:
+            signal_queue.set_value(db,"venue_balance",{"equity":equity,"available":available,"stamp":now,
+                                   "wallet":asset.get("walletBalance"),"cap":equity*self.mode.exposure,
+                                   "initial_margin":asset.get("initialMargin")})
+        if enforce and signal_queue.get(db,"venue_daily_kill") == today:
             raise BinanceError("DAILY_LOSS")
         return equity*self.mode.risk, min(available,equity*self.mode.exposure)
 
@@ -164,6 +190,10 @@ class BinanceExecution:
         if self.stream is not None and not self.stream.connected:
             return []
         if not rules or not decision.message:
+            return []
+        if db.execute("SELECT 1 FROM venue_orders WHERE status IN "
+                      "('INTENT','MISSING_UNCONFIRMED','NEW','PARTIALLY_FILLED','TRIGGERING','TRIGGERED') "
+                      "LIMIT 1").fetchone():
             return []
         row = db.execute("SELECT s.id,s.sent_at,s.side,e.payload FROM paper_signals s "
                          "JOIN paper_trades t ON t.id=s.id JOIN execution_events e ON e.signal_id=s.id "
@@ -193,9 +223,29 @@ class BinanceExecution:
             if positions or regular or algos:
                 return []  # one managed position per dedicated account
             config = self.api.call("symbol",symbol=symbol)
-            if len(config)!=1 or int(config[0]["leverage"]) > self.mode.leverage:
+            if len(config)!=1:
                 raise BinanceError("LEVERAGE_LIMIT")
-            if D(self.api.call("commission",symbol=symbol)["takerCommissionRate"]) > self.mode.fee:
+            actual = config[0]
+            fee = D(self.api.call("commission",symbol=symbol)["takerCommissionRate"])
+            venue_risk = None
+            if self.mode.managed:
+                if actual["marginType"].upper() not in {"CROSS","CROSSED"}:
+                    raise BinanceError("CROSS_REQUIRED")
+                brackets = self.api.call("brackets",symbol=symbol)
+                tier = brackets[0] if isinstance(brackets,list) else brackets
+                bracket = tier["brackets"][0]
+                if tier["symbol"] != symbol or D(str(bracket["notionalFloor"])) != 0:
+                    raise BinanceError("BRACKET_UNVERIFIED")
+                cap = min(D(str(bracket["notionalCap"]))*min(D(1),D(str(tier.get("notionalCoef",1)))),
+                          D(actual["maxNotionalValue"]))
+                funding = D(self.api.call("funding",symbol=symbol)["lastFundingRate"])
+                venue_risk = dict(_dynamic_margin=True,min_leverage=20,
+                                  max_leverage=min(50,int(bracket["initialLeverage"])),
+                                  liquidation_buffer=".02", maintenance_margin_rate=bracket["maintMarginRatio"],
+                                  maintenance_amount=bracket["cum"], notional_cap=cap,funding_8h=funding)
+            elif int(actual["leverage"]) > self.mode.leverage:
+                raise BinanceError("LEVERAGE_LIMIT")
+            if not 0 <= fee <= self.mode.fee:
                 raise BinanceError("TAKER_FEE_LIMIT")
             # The worker quote must still be fresh after account checks. Revalidate the venue book.
             candle_start = now//STEP*STEP
@@ -210,7 +260,9 @@ class BinanceExecution:
                     signal_queue.terminate_pending(db,key,"CANCELLED",now,"LIVE_CANDLE_VETO")
                 return []
             checked = executable_entry(quote,now,setup,D(original["tp2"]),rules.tick,rules=rules,
-                                       risk_budget=budget,cash=cash,model="limit_ioc",venue_fee=self.mode.fee)
+                                       risk_budget=budget,cash=cash,model="limit_ioc",venue_fee=fee,
+                                       venue_risk=venue_risk,tp1=D(original["tp1"]),
+                                       equity=budget/self.mode.risk)
             exit_quote = quote.bid if side == 1 else quote.ask
             if (checked.reason != "OK" or side*(exit_quote-setup.stop)<=0
                     or side*(exit_quote-D(original["tp1"]))>=0):
@@ -219,11 +271,29 @@ class BinanceExecution:
                 return []
             if quote.time <= at:
                 return []
+            if venue_risk:
+                if int(actual["leverage"]) != checked.leverage:
+                    reply = self.api.call("leverage",symbol=symbol,leverage=checked.leverage)
+                    if int(reply["leverage"]) != checked.leverage:
+                        raise BinanceError("LEVERAGE_UNCONFIRMED")
+                    return []  # require a fresh account, symbol config and quote before entry
+                with db:
+                    signal_queue.set_value(db,f"venue_sizing:{key}",dict(
+                        leverage=checked.leverage,margin=checked.margin,liq=checked.liq_price,
+                        loss=checked.loss_per_unit, fee=fee, funding=funding))
+                    notice = db.execute("SELECT note FROM execution_notices WHERE id=?",(key,)).fetchone()
+                    if notice:
+                        note = (f"\nCROSS {checked.leverage}× · margin {checked.margin:.4f} USDT"
+                                f" · risiko stres {checked.quantity*checked.loss_per_unit:.4f} USDT"
+                                f" · taker aktual {fee:.4%}")
+                        message, chart = notice[0].rsplit("\n",1)
+                        db.execute("UPDATE execution_notices SET done=0,note=? WHERE id=?",
+                                   (f"{message}{note}\n{chart}",key))
             result = self.order(db,key,symbol,"ENTRY",dict(symbol=symbol,side="BUY" if side==1 else "SELL",
                 type="LIMIT",timeInForce="IOC",price=format(checked.price,"f"),
                 quantity=format(checked.quantity,"f"),newOrderRespType="RESULT"),now)
             self.protect_entry(db,key,symbol,side,result,original,rules,now)
-        except (BinanceError,KeyError,IndexError,ValueError,StopIteration) as exc:
+        except (BinanceError,KeyError,IndexError,ValueError,TypeError,InvalidOperation,StopIteration) as exc:
             if isinstance(exc,BinanceError) and exc.code == "DAILY_LOSS":
                 with db:
                     signal_queue.terminate_pending(db,key,"REJECTED",now,"DAILY_LOSS")
@@ -232,27 +302,44 @@ class BinanceExecution:
         return []
 
     def protect_entry(self, db, key, symbol, side, result, signal, rules, now):
-        if result["status"] not in TERMINAL:
-            raise BinanceError("IOC_UNCONFIRMED",unknown=True)
         qty = D(result["executedQty"])
+        stop = D(signal["stop_loss"])
+        exit_side = "SELL" if side==1 else "BUY"
+        base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType="CONTRACT_PRICE")
+        stop_order = dict(base,type="STOP_MARKET",triggerPrice=format(stop,"f"),closePosition="true")
+        if result["status"] not in TERMINAL:
+            if qty > 0:
+                try:
+                    protective = self.order(db,key,symbol,"SL",stop_order,now)
+                    if protective["algoStatus"] not in ALGO_ACTIVE:
+                        raise BinanceError("SL_NOT_ACTIVE")
+                except (BinanceError,KeyError):
+                    self.block(db,key,now,"SL_UNCONFIRMED")
+                    self.emergency(db,key,symbol,side,qty,now)
+                    return
+            raise BinanceError("IOC_UNCONFIRMED",unknown=True)
         if qty == 0:
             with db:
                 db.execute("UPDATE venue_orders SET status='NO_FILL' WHERE signal_id=? AND role='ENTRY'",(key,))
                 signal_queue.terminate_pending(db,key,"MISSED",now,"IOC_NO_FILL")
             return
         entry = D(result["avgPrice"])
-        stop = D(signal["stop_loss"])
-        risk = qty*(side*(entry-stop)+self.mode.fee*(entry+stop))
+        sizing = signal_queue.get(db,f"venue_sizing:{key}")
+        fee = D(sizing["fee"]) if sizing else self.mode.fee
+        worst_stop = adjusted(stop,-side,STOP_STRESS) if sizing else stop
+        risk = qty*(side*(entry-worst_stop)+fee*(entry+worst_stop))
+        if sizing:
+            risk = max(risk,qty*D(sizing["loss"]))
         with db:
             db.execute("UPDATE paper_trades SET status='OPEN',entry=?,qty=?,remaining=?,filled_at=?,"
                        "risk=?,mark=?,checked=?,taker=?,slip='0',rate='0' WHERE id=? AND status='WAIT_FILL'",
                        (str(entry),str(qty),str(qty),int(result.get("updateTime",now*1000))//1000,
-                        str(risk),str(entry),now,str(self.mode.fee),key))
-        exit_side = "SELL" if side==1 else "BUY"
-        base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType="CONTRACT_PRICE")
+                        str(risk),str(entry),now,str(fee),key))
+            if sizing:
+                db.execute("INSERT OR IGNORE INTO paper_margin VALUES (?,?,?,?,?)",
+                           (key,sizing["leverage"],str(entry*qty/sizing["leverage"]),str(entry*qty),sizing["liq"]))
         try:
-            protective = self.order(db,key,symbol,"SL",dict(base,type="STOP_MARKET",
-                                     triggerPrice=format(stop,"f"),closePosition="true"),now)
+            protective = self.order(db,key,symbol,"SL",stop_order,now)
             if protective["algoStatus"] not in ("NEW","TRIGGERING","TRIGGERED","FINISHED"):
                 raise BinanceError("SL_NOT_ACTIVE")
             if protective["algoStatus"] != "NEW":
@@ -261,10 +348,24 @@ class BinanceExecution:
             self.block(db,key,now,"SL_UNCONFIRMED")
             self.emergency(db,key,symbol,side,qty,now)
             return
-        half = quantize_step(qty/2,rules.step)
-        for role,amount in (("TP1",half),("TP2",qty-half)):
+        if sizing:
+            pos = next((p for p in self.api.call("positions",symbol=symbol)
+                        if p["symbol"] == symbol and D(p["positionAmt"])),None)
+            if not pos:
+                return  # reconciliation verifies the close and cancels remaining orders
+            liq = D(pos["liquidationPrice"])
+            if not (liq == 0 and side == 1) and not _buffer_ok(entry,worst_stop,side,liq,D(".02")):
+                self.block(db,key,now,"ACTUAL_LIQUIDATION_BUFFER")
+                self.emergency(db,key,symbol,side,qty,now)
+                return
+            with db:
+                db.execute("UPDATE paper_margin SET liq_estimate=? WHERE id=?",(str(liq),key))
+        for role,amount in zip(("TP1","TP2"),split_targets(qty,rules.step)):
             if amount <= 0:
                 continue
+            if amount < rules.minimum:
+                self.block(db,key,now,"TP_BELOW_MIN_QTY_SL_ONLY")
+                return
             target = quantize_step(D(signal[role.lower()]),rules.tick,up=side==1)
             self.order(db,key,symbol,role,dict(base,type="TAKE_PROFIT_MARKET",
                        triggerPrice=format(target,"f"),quantity=format(amount,"f"),reduceOnly="true"),now)
@@ -272,22 +373,38 @@ class BinanceExecution:
             self.notice(db,key,"PROTECTED","Entry terkonfirmasi, proteksi dan target tercatat.")
 
     def emergency(self, db, key, symbol, side, expected, now):
-        positions = self.api.call("positions")
-        size = next((D(p["positionAmt"]) for p in positions if p["symbol"]==symbol),D(0))
-        if not size:
-            return
-        if side*size <= 0 or abs(size)!=expected:
-            self.block(db,key,now,"EMERGENCY_MANUAL_REQUIRED")
-            return
         try:
-            self.order(db,key,symbol,"EMERGENCY",dict(symbol=symbol,side="SELL" if side==1 else "BUY",
+            attempts = db.execute(
+                "SELECT client_id,role,status,request FROM venue_orders WHERE signal_id=? "
+                "AND (role='EMERGENCY' OR role GLOB 'EMERGENCY:*') ORDER BY rowid DESC",(key,)
+            ).fetchall()
+            if attempts:
+                cid, _, status, request = attempts[0]
+                if status == "REJECTED":
+                    raise BinanceError("EMERGENCY_MANUAL_REQUIRED")
+                previous = self.lookup(db,cid,symbol)
+                if previous["status"] not in TERMINAL:
+                    raise BinanceError("EMERGENCY_UNCONFIRMED")
+            positions = self.api.call("positions")
+            size = next((D(p["positionAmt"]) for p in positions if p["symbol"]==symbol),D(0))
+            if not size:
+                return
+            if side*size <= 0 or abs(size) != expected:
+                raise BinanceError("EMERGENCY_MANUAL_REQUIRED")
+            if attempts and D(json.loads(request)["quantity"])-D(previous["executedQty"]) != abs(size):
+                raise BinanceError("EMERGENCY_RESIDUAL_UNCONFIRMED")
+            if attempts and (D(previous["executedQty"]) <= 0 or len(attempts) >= 5):
+                raise BinanceError("EMERGENCY_MANUAL_REQUIRED")
+            role = "EMERGENCY" if not attempts else f"EMERGENCY:{len(attempts)+1}"
+            self.order(db,key,symbol,role,dict(symbol=symbol,side="SELL" if side==1 else "BUY",
                        type="MARKET",reduceOnly="true",quantity=format(abs(size),"f"),
                        newOrderRespType="RESULT"),now)
-        except BinanceError:
-            self.block(db,key,now,"EMERGENCY_UNCONFIRMED")
+        except BinanceError as exc:
+            self.block(db,key,now,exc.code if isinstance(exc.code,str) and
+                       exc.code.startswith("EMERGENCY_") else "EMERGENCY_UNCONFIRMED")
 
     def filled_qty(self, symbol, actual_order_id):
-        if not actual_order_id:
+        if not actual_order_id or str(actual_order_id) == "0":
             return D(0)
         total = D(0)
         for fill in self.api.call("trades",symbol=symbol,orderId=str(actual_order_id),limit=1000):
@@ -303,15 +420,31 @@ class BinanceExecution:
         base = dict(symbol=symbol,side=exit_side,algoType="CONDITIONAL",workingType="CONTRACT_PRICE")
         orders = {role:(cid,status) for cid,role,status in db.execute(
             "SELECT client_id,role,status FROM venue_orders WHERE signal_id=?",(key,))}
+        if "EMERGENCY" in orders:
+            self.emergency(db,key,symbol,side,remaining,now)
+            return
         active_sl = None
         if "SL" in orders:
-            cid, _ = orders["SL"]
+            cid, status = orders["SL"]
+            if status == "REJECTED":
+                self.emergency(db,key,symbol,side,remaining,now)
+                return
             sl = self.lookup(db,cid,symbol,True,allow_missing=True)
+            if sl is None and any(o.get("clientAlgoId") == cid for o in self.api.call("algos")):
+                self.block(db,key,now,"SL_UNCONFIRMED")
+                return
             if sl is None:
-                # SL intent was recorded but exchange has no record: safe to place with same client id.
                 pass
-            elif sl.get("algoStatus") in ("NEW","TRIGGERING","TRIGGERED"):
+            elif sl.get("algoStatus") == "NEW":
                 active_sl = sl
+            elif sl.get("algoStatus") in ALGO_ACTIVE:
+                actual = sl.get("actualOrderId")
+                if actual and str(actual) != "0":
+                    exit_order = self.api.call("query",symbol=symbol,orderId=str(actual))
+                    if exit_order["status"] in TERMINAL:
+                        self.block(db,key,now,"SL_NO_LONGER_ACTIVE")
+                        self.emergency(db,key,symbol,side,remaining,now)
+                return
             elif sl.get("algoStatus") in ALGO_TERMINAL:
                 self.block(db,key,now,"SL_NO_LONGER_ACTIVE")
                 self.emergency(db,key,symbol,side,remaining,now)
@@ -335,109 +468,61 @@ class BinanceExecution:
             if protective["algoStatus"] != "NEW":
                 return
 
-        qty = D(signal.get("_entry_qty", "0"))
-        if qty <= 0:
-            qty = remaining
-        full_half = quantize_step(qty/2, rules.step)
-
-        tp1_outstanding = D(0)
-        place_tp1 = D(0)
-        if remaining > full_half:
-            tp1 = None
-            if "TP1" in orders:
-                cid, _ = orders["TP1"]
-                tp1 = self.lookup(db,cid,symbol,True,allow_missing=True)
-            if tp1 is None:
-                # No TP1 order exists at all. Only safe when full position is still open.
-                if remaining != qty:
-                    self.block(db,key,now,"TP_STATE_UNKNOWN")
-                    return
-                place_tp1 = full_half
-                tp2_amt = quantize_step(full_half, rules.step)
-            elif tp1.get("algoStatus") in ("NEW","TRIGGERING","TRIGGERED"):
-                actual_id = tp1.get("actualOrderId")
-                if actual_id:
-                    filled = self.filled_qty(symbol, actual_id)
-                else:
-                    # No actual order id means no fills can be proven; only safe when nothing has exited.
-                    if remaining != qty:
-                        self.block(db,key,now,"TP_STATE_UNKNOWN")
-                        return
-                    filled = D(0)
-                tp1_outstanding = max(D(0), full_half - filled)
-                if tp1_outstanding > remaining:
-                    self.block(db,key,now,"TP_SIZE_MISMATCH")
-                    return
-                tp2_amt = quantize_step(remaining - tp1_outstanding, rules.step)
-            elif tp1.get("algoStatus") in ALGO_TERMINAL:
-                actual_id = tp1.get("actualOrderId")
-                filled = self.filled_qty(symbol, actual_id) if actual_id else D(0)
-                if filled > 0:
-                    # TP1 partially/fully filled then terminal. We cannot resize a terminal TP1 in place.
-                    # Cover the exact remaining position with TP2 only (SL still active via closePosition).
-                    tp1_outstanding = D(0)
-                    place_tp1 = D(0)
-                    tp2_amt = quantize_step(remaining, rules.step)
-                elif remaining == qty:
-                    # No fills evidence but full position still open: full TP1 still needed.
-                    place_tp1 = full_half
-                    tp2_amt = quantize_step(full_half, rules.step)
-                else:
-                    # Terminal with no provable fills and position already partially reduced: unsafe to guess.
-                    self.block(db,key,now,"TP_STATE_UNKNOWN")
-                    return
-            else:
-                self.block(db,key,now,"TP1_STATUS_UNKNOWN")
+        qty = D(signal.get("_entry_qty", remaining))
+        first, second = split_targets(qty,rules.step)
+        exits = {}
+        outstanding = D(0)
+        filled_total = D(0)
+        for role, planned in (("TP1",first),("TP2",second)):
+            if role not in orders:
+                continue
+            cid, status = orders[role]
+            if status == "REJECTED":
+                exits[role] = status
+                continue
+            data = self.lookup(db,cid,symbol,True,allow_missing=True,missing_status="MISSING_UNCONFIRMED")
+            if data is None:
+                self.block(db,key,now,f"{role}_STATUS_UNKNOWN")
                 return
-        else:
-            tp2_amt = quantize_step(remaining, rules.step)
-
-        desired = []
-        if place_tp1 > 0:
-            desired.append(("TP1", quantize_step(place_tp1, rules.step)))
-        if tp2_amt > 0:
-            desired.append(("TP2", tp2_amt))
-
-        desired_total = sum((a for _,a in desired), D(0)) + tp1_outstanding
-        if desired_total != remaining:
-            residue = remaining - desired_total
-            if abs(residue) < rules.step and desired:
-                role, amt = desired[-1]
-                adjusted = quantize_step(amt + residue, rules.step)
-                if adjusted >= 0 and (sum((a for r,a in desired[:-1]), D(0)) + tp1_outstanding + adjusted) == remaining:
-                    desired[-1] = (role, adjusted)
-                    desired_total = remaining
-            if desired_total != remaining:
+            status = data["algoStatus"]
+            if status not in ALGO_ACTIVE | ALGO_TERMINAL:
+                self.block(db,key,now,f"{role}_STATUS_UNKNOWN")
+                return
+            done = self.filled_qty(symbol,data.get("actualOrderId"))
+            amount = D(data.get("quantity",planned))
+            if not 0 <= done <= amount:
                 self.block(db,key,now,"TP_SIZE_MISMATCH")
                 return
+            filled_total += done
+            if status in ALGO_ACTIVE:
+                outstanding += amount-done
+            exits[role] = status
 
+        if remaining != qty-filled_total or outstanding > remaining or remaining % rules.step:
+            self.block(db,key,now,"TP_SIZE_MISMATCH")
+            return
+        uncovered = remaining-outstanding
+        desired = []
+        if "TP1" not in exits and "TP2" not in exits and first:
+            desired.append(("TP1",first))
+            uncovered -= first
+        if "TP2" not in exits and uncovered > 0:
+            desired.append(("TP2",uncovered))
+            uncovered = D(0)
+        if uncovered:
+            self.block(db,key,now,"TP_TERMINAL_RESIDUAL_SL_ONLY")
         for role, amount in desired:
-            if amount <= 0:
-                continue
-            if role == "TP1" and "TP1" in orders and tp1_outstanding > 0:
-                continue
-            if role in orders:
-                cid, status = orders[role]
-                existing = self.lookup(db,cid,symbol,True,allow_missing=True)
-                if existing is None:
-                    pass  # definitively absent, safe to recreate with same id
-                elif existing.get("algoStatus") in ("NEW","TRIGGERING","TRIGGERED","FINISHED"):
-                    continue
-                else:
-                    # terminal/missing handled above for TP1; TP2 terminal means don't duplicate blindly
-                    if role == "TP2" and existing.get("algoStatus") in ALGO_TERMINAL:
-                        self.block(db,key,now,"TP_STATE_UNKNOWN")
-                        return
-                    continue
             target = quantize_step(D(signal[role.lower()]),rules.tick,up=side==1)
+            if amount < rules.minimum:
+                self.block(db,key,now,"TP_BELOW_MIN_QTY_SL_ONLY")
+                return
             try:
                 self.order(db,key,symbol,role,dict(base,type="TAKE_PROFIT_MARKET",
-                           triggerPrice=format(target,"f"),quantity=format(amount,"f"),reduceOnly="true"),
-                           now,replace_missing=True)
+                           triggerPrice=format(target,"f"),quantity=format(amount,"f"),reduceOnly="true"),now)
             except BinanceError:
-                # TP placement failure is risky but not the same as missing SL.
                 self.block(db,key,now,f"{role}_UNCONFIRMED")
                 return
+
     def recover(self, db, symbol, now, rules):
         if not rules:
             return
@@ -486,69 +571,41 @@ class BinanceExecution:
                 remaining = abs(D(pos["positionAmt"])) if pos else D(0)
                 if pos and (side*D(pos["positionAmt"]) <= 0 or remaining > qty):
                     raise BinanceError("MANUAL_POSITION_CHANGE")
+                if pos:
+                    signal["_entry_qty"] = str(qty)
+                    self.ensure_protection(db,key,symbol,side,signal,remaining,rules,now)
                 orders = db.execute("SELECT client_id,role,status FROM venue_orders WHERE signal_id=?",(key,)).fetchall()
                 confirmed_ids = {}
 
-                # If entry filled but we crashed before SL intent row existed, recreate protection from
-                # known entry/position state without placing a second entry.
-                if not any(role=="SL" for _,role,_ in orders) and pos:
-                    signal["_entry_qty"] = str(qty)
-                    self.ensure_protection(db,key,symbol,side,signal,remaining,rules,now)
-                    orders = db.execute("SELECT client_id,role,status FROM venue_orders WHERE signal_id=?",(key,)).fetchall()
-
                 for cid,role,status in orders:
                     if status == "REJECTED":
-                        if role == "SL" and pos:
-                            self.block(db,key,now,"SL_REJECTED")
-                            self.emergency(db,key,symbol,side,remaining,now)
                         continue
                     is_algo = role in ("TP1","TP2","SL")
-                    data = self.lookup(db,cid,symbol,is_algo,allow_missing=True)
+                    data = self.lookup(db,cid,symbol,is_algo,allow_missing=True,
+                                       missing_status="MISSING_UNCONFIRMED")
                     if data is None:
-                        if role == "SL" and pos:
-                            signal["_entry_qty"] = str(qty)
-                            self.ensure_protection(db,key,symbol,side,signal,remaining,rules,now)
                         continue
                     exchange_id = data.get("actualOrderId") if is_algo else data.get("orderId")
-                    if exchange_id:
+                    if exchange_id and str(exchange_id) != "0":
                         confirmed_ids[str(exchange_id)] = role
-                    if role == "SL" and pos and data.get("algoStatus") in ALGO_TERMINAL:
-                        self.block(db,key,now,"SL_NO_LONGER_ACTIVE")
-                        self.emergency(db,key,symbol,side,remaining,now)
                     if is_algo and not pos and data.get("algoStatus") == "NEW":
                         cancelled = self.api.call("cancel_algo",clientAlgoId=cid)
-                        if isinstance(cancelled,dict) and "algoStatus" in cancelled:
-                            self.log_order(db,cid,cancelled,True)
+                        if not isinstance(cancelled,dict) or cancelled.get("algoStatus") not in ALGO_TERMINAL:
+                            raise BinanceError("CANCEL_UNCONFIRMED")
+                        self.log_order(db,cid,cancelled,True)
+                    elif not pos and ((is_algo and data["algoStatus"] not in ALGO_TERMINAL)
+                                      or (not is_algo and data["status"] not in TERMINAL)):
+                        raise BinanceError("EXIT_TERMINAL_UNCONFIRMED")
 
                 if pos:
                     mark = D(pos["markPrice"])
                     with db:
                         db.execute("UPDATE paper_trades SET status=?,remaining=?,mark=?,checked=? WHERE id=?",
                                    ("TP1_PARTIAL" if remaining<qty else "OPEN",str(remaining),str(mark),now,key))
-                    # Ensure missing protection/targets are repaired from actual remaining position.
-                    signal["_entry_qty"] = str(qty)
-                    self.ensure_protection(db,key,symbol,side,signal,remaining,rules,now)
-                    # Refresh confirmed ids after potential repairs.
-                    for cid,role,status in db.execute("SELECT client_id,role,status FROM venue_orders WHERE signal_id=?",(key,)):
-                        if role in ("TP1","TP2","SL") and status not in ("REJECTED","MISSING","INTENT"):
-                            data = db.execute("SELECT response FROM venue_orders WHERE client_id=?",(cid,)).fetchone()
-                            if data and data[0]:
-                                payload_resp = json.loads(data[0])
-                                exchange_id = payload_resp.get("actualOrderId") or payload_resp.get("orderId")
-                                if exchange_id:
-                                    confirmed_ids[str(exchange_id)] = role
-                        elif role == "ENTRY":
-                            data = db.execute("SELECT response FROM venue_orders WHERE client_id=?",(cid,)).fetchone()
-                            if data and data[0]:
-                                payload_resp = json.loads(data[0])
-                                exchange_id = payload_resp.get("orderId")
-                                if exchange_id:
-                                    confirmed_ids[str(exchange_id)] = "ENTRY"
-
                 self.capture(db,key,symbol,side,qty,confirmed_ids,now,closed=not pos)
                 if not pos and not (set(confirmed_ids.values())-{"ENTRY"}):
                     self.block(db,key,now,"UNATTRIBUTED_CLOSE")
-            except (BinanceError,KeyError,ValueError) as exc:
+            except (BinanceError,KeyError,ValueError,TypeError,InvalidOperation) as exc:
                 # Unknown/transport status must fail closed without retries that could duplicate.
                 self.block(db,key,now,exc.code if isinstance(exc,BinanceError) else "RECONCILIATION_ERROR")
 

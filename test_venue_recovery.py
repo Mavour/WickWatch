@@ -334,6 +334,8 @@ def test_recover_tp2_missing_after_tp1_fill():
     api.protects[sl_id] = {"algoId":10,"algoStatus":"NEW","actualOrderId":"10"}
 
     api.protects[tp1_id] = {"algoId":11,"algoStatus":"FINISHED","actualOrderId":"11"}
+    api.fills = [dict(id=77,orderId=11,price="105",qty="0.25",commission="0.001",
+                      commissionAsset="USDT",realizedPnl="1",time=book.time*1000)]
 
     adapter.recover(db, "METUSDT", book.time+2, RULES)
 

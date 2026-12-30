@@ -30,6 +30,9 @@ ENDPOINTS = {
     "config": ("GET","/fapi/v1/accountConfig","signed"),
     "symbol": ("GET","/fapi/v1/symbolConfig","signed"),
     "commission": ("GET","/fapi/v1/commissionRate","signed"),
+    "brackets": ("GET","/fapi/v1/leverageBracket","signed"),
+    "leverage": ("POST","/fapi/v1/leverage","signed"),
+    "funding": ("GET","/fapi/v1/premiumIndex","public"),
     "positions": ("GET","/fapi/v3/positionRisk","signed"),
     "open": ("GET","/fapi/v1/openOrders","signed"),
     "algos": ("GET","/fapi/v1/openAlgoOrders","signed"),
@@ -59,6 +62,8 @@ class FuturesREST:
     def call(self, endpoint, **params):
         with self.lock:
             method,path,auth = ENDPOINTS[endpoint]
+            if self.mode.name == "live" and method != "GET":
+                raise BinanceError("LIVE_LOCKED")
             if endpoint == "permissions" and self.mode.name != "live":
                 raise BinanceError("VENUE_MISMATCH")
             if time.monotonic() < self.cooldown:

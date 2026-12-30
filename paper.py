@@ -3,12 +3,12 @@
 from decimal import Decimal as D
 from typing import Protocol
 
-from risk import adjusted, executable_entry, limits, quantize_step, settings
 from strategy import STEP, WITA
 from datetime import datetime
 import signal_queue
 import json
 import config
+from risk import adjusted, executable_entry, limits, quantize_step, settings
 
 
 SCHEMA = """
@@ -100,7 +100,11 @@ def daily_blocked(db, now):
     if anchor is None:
         signal_queue.set_value(db,day_key,current)
         anchor = current
-    if current <= D(anchor)*(1-limits(db, now)[1]):
+    allowance_key = ":".join(day_key.split(":")[:2])+":loss_basis"
+    basis = D(signal_queue.get(db,allowance_key,str(anchor)))
+    signal_queue.set_value(db,allowance_key,basis)
+    daily_loss = min(D(".02"),limits(db, now)[1])
+    if current <= 0 or D(anchor)-current >= abs(basis)*daily_loss:
         signal_queue.set_value(db,"daily_kill",day_key)
     return signal_queue.get(db,"daily_kill") == day_key
 
@@ -112,7 +116,8 @@ def entry_budget(db, now=None):
     reserved = sum((D(margin)*D(left)/D(qty) if margin is not None else D(entry)*D(left)
                     for entry,left,qty,_,margin in open_rows),D(0))
     open_risk = sum((D(risk)*D(left)/D(qty) for _,left,qty,risk,_ in open_rows),D(0))
-    return (max(D(0),min(current*settings(db, now)[1],current*limits(db, now)[0]-open_risk)),
+    return (max(D(0),min(current*min(D(".01"),settings(db, now)[1]),
+                         current*min(D(".01"),limits(db, now)[0])-open_risk)),
             max(D(0),min(current,balance(db, now))-reserved))
 
 
@@ -183,8 +188,8 @@ class PaperExecution:
             if rules:
                 import settings_store
                 profile = settings_store._stored(db)
-                if profile and db.execute("SELECT COUNT(*) FROM paper_trades WHERE "
-                        "status IN ('OPEN','TP1_PARTIAL')").fetchone()[0] >= profile["max_positions"]:
+                if profile and db.execute("SELECT 1 FROM paper_trades WHERE "
+                        "status IN ('OPEN','TP1_PARTIAL') LIMIT 1").fetchone():
                     reject("MAX_POSITIONS")
                     return
                 latency = limits(db, now)[3]
@@ -212,7 +217,8 @@ class PaperExecution:
                 if budget <= 0 or cash <= 0:
                     return finish("REJECTED","Batas modal atau risiko portofolio")
                 checked_entry = executable_entry(quote,now,s._replace(entry_min=lower,entry_max=upper,
-                    expires=expires),tp2,rules.tick,rules=rules,risk_budget=budget,cash=cash,db=db,settings_now=now)
+                    expires=expires),tp2,rules.tick,rules=rules,risk_budget=budget,cash=cash,db=db,
+                    settings_now=now,equity=equity(db,now),tp1=tp1)
                 if checked_entry.reason != "OK":
                     reject(checked_entry.reason)
                     return

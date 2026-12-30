@@ -5,8 +5,8 @@ from datetime import datetime
 from decimal import Decimal as D
 from html import escape
 
-from paper import balance, daily_equity_key, ledger
-from risk import limits, settings
+from paper import balance, daily_equity_key, equity, ledger
+from risk import MARGIN_FRACTION, STOP_STRESS, limits, settings
 import signal_queue
 from strategy import DAY, WITA
 
@@ -137,8 +137,15 @@ def reply(db, now, command, arg):
         if venue != "paper":
             from execution_mode import load
             mode = load()
-            return (f"<b>{label} · Risiko</b>\nRisiko entry {mode.risk:.2%} · Eksposur {mode.exposure:.2%}\n"
-                    f"Batas rugi harian {mode.daily_loss:.2%} · Leverage maksimum {mode.leverage}×")
+            account = signal_queue.get(db,"venue_balance",{})
+            current = (f"\nEquity {number(account['equity'])} · Free {number(account['available'])}"
+                       f" · Margin awal {number(account.get('initial_margin'))}"
+                       f" · Cap {number(account.get('cap'))} USDT\nSnapshot {stamp(account['stamp'])}"
+                       if account else "")
+            return (f"<b>{label} · Risiko</b>\nRisiko per trade dan total {mode.risk:.2%}"
+                    f" · Margin {mode.exposure:.2%} dari equity\n"
+                    f"Rugi harian {mode.daily_loss:.2%} · CROSS 20–{mode.leverage}× · Maks 1 posisi"
+                    f" · Stres SL {STOP_STRESS:.2%}" + current)
         total,daily,depth,latency = limits(db, now)
         from settings_store import runtime_config
         from risk import _paper_runtime
@@ -149,11 +156,15 @@ def reply(db, now, command, arg):
         funding_note = "asumsi 0" if not funding else f"asumsi {funding:+.4%}/8 jam"
         shadow = ", ".join(f"{name} {indicators[name+'_mode']}"
                            for name in ("atr","flow","reaction","session","strength","news"))
-        return (f"<b>PAPER MODE · Risiko</b>\nModal {capital:f} USDT · Risiko {risk:.2%} per posisi\n"
-                f"Risiko total {total:.2%} · Batas rugi harian {daily:.2%}\n"
+        current = equity(db,now)
+        return (f"<b>PAPER MODE · Risiko</b>\nModal {capital:f} · Saldo {balance(db,now):.4f}"
+                f" · Equity {current:.4f} USDT\n"
+                f"Risiko per posisi {min(risk,D('.01')):.2%} · Total {min(total,D('.01')):.2%}"
+                f" · Batas rugi harian {min(daily,D('.02')):.2%}\n"
                 f"Latensi {latency:f}s · Maksimum {depth:.0%} kedalaman bid/ask\n"
                 f"{profile['margin_mode']} {profile['min_leverage']}–{profile['max_leverage']}×"
-                f" · Margin max {profile['max_margin_per_trade']} · Maks {profile['max_positions']} posisi\n"
+                f" · Margin max {max(D(0),current)*MARGIN_FRACTION:.4f} USDT"
+                f" ({MARGIN_FRACTION:.2%}) · Maks 1 posisi\n"
                 f"Buffer liq {D(profile['liquidation_buffer']):.2%} · MMR model {D(profile['maintenance_margin_rate']):.3%}"
                 f" · Maintenance amount {profile['maintenance_amount']}\n"
                 f"{profile['entry_model']} · Maker {maker:.3%} · Taker {fee:.3%} · Slippage {slip:.3%}\n"

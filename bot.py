@@ -498,15 +498,28 @@ def daily_summary(db, send):
         return
     lines = [f"Monday CRT | {local:%Y-%m-%d %H:%M} WITA" if send is print else
              f"☀️ <b>Ringkasan harian</b>  ·  {local:%d/%m %H:%M} WITA\nHarga terakhir · USDT"]
+    members = watchlist.members(db)
+    since = now-DAY
+    signals = db.execute("SELECT COUNT(*) FROM paper_signals WHERE sent_at>=?",(since,)).fetchone()[0]
+    fills = db.execute("SELECT COUNT(*) FROM paper_trades WHERE filled_at>=?",(since,)).fetchone()[0]
+    setups = db.execute("SELECT COUNT(*) FROM crt_shadow WHERE policy='multi' AND first_seen>=?",(since,)).fetchone()[0]
+    skips = db.execute("SELECT reason,COUNT(DISTINCT id) n FROM entry_rejections WHERE stamp>=? "
+                       "GROUP BY reason ORDER BY n DESC,reason LIMIT 5",(since,)).fetchall()
+    health = signal_queue.get(db,"health",{})
+    age = now-health["last_quote"] if health.get("last_quote") else None
+    lines += [f"Aset {len(members)} · Setup {setups} · Sinyal {signals} · Fill {fills}",
+              "Skip " + (", ".join(f"{reason} {n}" for reason,n in skips) or "—"),
+              f"Worker {'aktif' if now-health.get('worker',0)<=30 else 'stale'}"
+              f" · Umur quote {str(age)+'s' if age is not None else '—'}"]
     prices = {}
-    for symbol, generation in watchlist.members(db).items():
+    for symbol, generation in members.items():
         try:
             ticker = market("v2/ticker/price", symbol=symbol)
             if -1 <= int(time.time()) - ticker["time"] // 1000 <= config.QUOTE_MAX_SECONDS:
                 prices[generation] = str(D(ticker["price"]))
         except DATA_ERRORS:
             continue
-    for symbol, generation in watchlist.members(db).items():
+    for symbol, generation in members.items():
         row = db.execute("SELECT code,evaluated_at FROM decisions WHERE symbol=? "
                          "ORDER BY rowid DESC LIMIT 1", (symbol,)).fetchone()
         pending = db.execute("SELECT pending FROM watchlist WHERE generation=?", (generation,)).fetchone()
@@ -609,6 +622,8 @@ def run_symbol(db, send, symbol, generation, cache, sizes, split=False):
                 decision = Decision("PRE_ENTRY_SL", decision.levels, setup=decision.setup)
         if split:
             with db:
+                if bars:
+                    signal_queue.observe_crt(db,symbol,now,bars,None,contracts[symbol],baseline=decision)
                 signal_queue.candidate(db,f"{symbol}:{monday(now)}",symbol,now,decision,INVALID_ENTRY)
                 signal_queue.validation_event(db,symbol,now,decision,INVALID_ENTRY)
         elif send is not print:

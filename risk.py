@@ -6,6 +6,9 @@ from decimal import ROUND_FLOOR, ROUND_CEILING
 from typing import NamedTuple
 import config
 
+MARGIN_FRACTION = D(".0267")
+STOP_STRESS = D(".001")
+
 
 def setting(name, default):
     value = D(os.getenv("PAPER_" + name, default))
@@ -134,7 +137,7 @@ def _buffer_ok(entry, stop, side, liq, buffer_frac):
 
 def executable_entry(quote, now, setup, target, tick, *, rules=None,
                      qty_limit=None, risk_budget=None, cash=None, model=None, venue_fee=None,
-                     db=None, settings_now=None):
+                     db=None, settings_now=None, equity=None, venue_risk=None, tp1=None):
     """A single pricing and liquidity check for alert and fill."""
     if now > setup.expires:
         return EntryCheck("EXPIRED")
@@ -150,11 +153,11 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
         return EntryCheck("PRICE_OUTSIDE_ZONE")
     if 2*(quote.ask-quote.bid) > D(config.MAX_SPREAD)*(quote.ask+quote.bid):
         return EntryCheck("WIDE_SPREAD")
-    cfg = _paper_runtime(db, settings_now) if venue_fee is None else {}
+    cfg = _paper_runtime(db, settings_now) if venue_fee is None else venue_risk or {}
     if venue_fee is None:
-        _, _, _, fee, slip, _ = settings(db, settings_now)
+        _, _, _, fee, slip, funding = settings(db, settings_now)
     else:
-        fee, slip = venue_fee, D(0)
+        fee, slip, funding = venue_fee, D(0), D(cfg.get("funding_8h",0))
     if model is None:
         model = ("limit_ioc" if venue_fee is not None else
                  cfg.get("entry_model", os.getenv("PAPER_ENTRY_MODEL","market")))
@@ -167,8 +170,11 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
         return EntryCheck("SLIPPAGE_OUTSIDE_ZONE",entry)
     risk = side*(entry-setup.stop)
     reward = side*(target-entry)
-    stop_fill = quantize_step(adjusted(setup.stop,-side,slip),tick,up=side==-1)
-    loss = side*(entry-stop_fill)+fee*(entry+stop_fill)
+    dynamic = bool(cfg.get('_dynamic_margin'))
+    stop_fill = quantize_step(adjusted(setup.stop,-side,max(slip,STOP_STRESS) if dynamic else slip),
+                              tick,up=side==-1)
+    carry = entry*max(D(0),side*funding)*3 if dynamic else D(0)
+    loss = side*(entry-stop_fill)+fee*(entry+stop_fill)+carry
     net_target = adjusted(target,-side,slip)
     if risk <= 0 or reward < config.MIN_R*risk or (
             rules and side*(net_target-entry)-fee*(net_target+entry) <= 0):
@@ -177,8 +183,9 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
         return EntryCheck("OK",entry,loss_per_unit=loss)
     depth_frac = D(str(cfg["depth_fraction"])) if venue_fee is None else D(1)
     depth = (quote.ask_qty if side == 1 else quote.bid_qty)*depth_frac
-    dynamic = bool(cfg.get('_dynamic_margin'))
     max_margin = D(str(cfg.get('max_margin_per_trade', '999999')))
+    if dynamic and equity is not None:
+        max_margin = max(D(0),equity)*MARGIN_FRACTION
     min_lev = int(cfg.get('min_leverage', 1))
     max_lev = int(cfg.get('max_leverage', 1))
     liq_buffer = D(str(cfg.get('liquidation_buffer', '0.01')))
@@ -198,6 +205,7 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
 
     # Choose the largest feasible quantity, then the lowest leverage at that size.
     maximum = min(depth, risk_budget/loss) if risk_budget is not None else depth
+    maximum = min(maximum,rules.maximum,D(cfg.get("notional_cap","Infinity"))/entry)
     if qty_limit is not None:
         maximum = min(maximum,qty_limit)
     best = None
@@ -208,12 +216,15 @@ def executable_entry(quote, now, setup, target, tick, *, rules=None,
             affordable = min(affordable,cash/(D(1)/lev+fee))
         qty = quantize_step(max(D(0),min(maximum,affordable/entry)),rules.step)
         half = quantize_step(qty/2,rules.step)
-        if half < rules.minimum or half*entry < rules.notional:
+        first_price = min(tp1,entry) if tp1 is not None else entry
+        if half < rules.minimum or half*first_price < rules.notional or (qty-half)*min(target,entry) < rules.notional:
+            if half >= rules.minimum and tp1 is not None:
+                reason = "MIN_NOTIONAL"
             continue
         notional = qty*entry
         margin = notional/lev
         liq = _estimated_liq_price(entry,side,qty,margin,mmr,maint_amount)
-        if liq_buffer and not _buffer_ok(entry,setup.stop,side,liq,liq_buffer):
+        if liq_buffer and not _buffer_ok(entry,stop_fill,side,liq,liq_buffer):
             reason = "SL_TOO_CLOSE_TO_LIQUIDATION"
             continue
         if best is None or qty > best.quantity:

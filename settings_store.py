@@ -301,7 +301,21 @@ def update(db, changes, *, actor="owner", reason="telegram:/setting", now=None):
                 db.execute("INSERT INTO settings_audit(stamp,actor,scope,key,old_value,new_value,reason) VALUES (?,?,?,?,?,?,?)",
                            (now, actor, "paper", k, str(current.get(k)), str(new[k]), reason))
         if applied:
+            if "capital" in applied:
+                from paper import daily_equity_key
+                old_key = daily_equity_key(db,now)
+                anchor = signal_queue.get(db,old_key)
+                killed = signal_queue.get(db,"daily_kill") == old_key
             signal_queue.set_value(db, SETTINGS_KEY, new)
+            if "capital" in applied:
+                new_key = daily_equity_key(db,now)
+                if anchor is not None:
+                    basis_key = ":".join(old_key.split(":")[:2])+":loss_basis"
+                    if signal_queue.get(db,basis_key) is None:
+                        signal_queue.set_value(db,basis_key,anchor)
+                    signal_queue.set_value(db,new_key,D(anchor)+D(new["capital"])-D(current["capital"]))
+                if killed:
+                    signal_queue.set_value(db,"daily_kill",new_key)
         return new, applied
 
 def reset_defaults(db, *, actor="owner", reason="telegram:/setting reset", now=None):

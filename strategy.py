@@ -95,7 +95,8 @@ def rejected(bars, level, side):
     return blocked
 
 
-def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_fee=None, db=None):
+def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_fee=None, db=None,
+             daily=False):
     local = datetime.fromtimestamp(now, WITA)
     week = monday(now)
     bars = [b for b in candles if b.end <= now]
@@ -103,11 +104,13 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
         return Decision("DATA_GAP")
     if any(not 0 < b.low <= b.close <= b.high for b in bars) or tick <= 0:
         return Decision("BAD_DATA")
-    if local.weekday() == 0:
+    if local.weekday() == 0 and not daily:
         return Decision("MONDAY_WITA")
-    if now < week + DAY:
+    if now < week + DAY and not daily:
         return Decision("RANGE_UNLOCKED")
-    previous, mon = aggregate(bars[:672]), aggregate(bars[672:768])
+    day = now//DAY*DAY
+    start = (day-(week-WEEK))//STEP if daily else 768
+    previous, mon = aggregate(bars[:672]), aggregate(bars[start-96:start])
     levels = Levels(mon.low, mon.high, (mon.high + mon.low) / 2, previous.low, previous.high)
 
     context = None
@@ -117,7 +120,7 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
 
     if (quote and not 0 < quote.bid <= quote.ask) or mon.high <= mon.low:
         return skip("BAD_DATA")
-    setup, reason = latest_reclaim(bars[768:], levels)
+    setup, reason = latest_reclaim(bars[start:], levels)
     if not setup:
         return skip(reason)
     side, extreme, confirmed = setup
@@ -173,7 +176,7 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
                 return skip("WEEKLY_REJECTION")
     checked = executable_entry(quote,now,context,target,tick,rules=rules,
                                model="limit_ioc" if venue_fee is not None else None,venue_fee=venue_fee,
-                               db=db, settings_now=now)
+                               db=db, settings_now=now,tp1=levels.mid)
     if checked.reason != "OK":
         legacy = {"PRICE_OUTSIDE_ZONE":"WAIT_ENTRY_BAND","LOW_RR":"LOW_RR_QUOTE"}
         return skip(checked.reason if rules else legacy.get(checked.reason,checked.reason))
@@ -183,7 +186,7 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
     net = (net_rr(price,stop,target,side,db=db,now=now) if venue_fee is None else
            (reward - venue_fee*(price+target))/(risk+venue_fee*(price+stop)))
     message = (
-        f"[{symbol}] {direction} | Monday CRT\n"
+        f"[{symbol}] {direction} | {'Daily' if daily else 'Monday'} CRT\n"
         f"{local:%d/%m/%Y %H:%M:%S} WITA\n\n"
         f"PRICE TO ENTER: {price:f} USDT ({'ask' if long else 'bid'})\n"
         f"{execution_line}"
@@ -204,3 +207,11 @@ def evaluate(symbol, now, candles, quote, tick, *, live=None, rules=None, venue_
         f"https://www.binance.com/en/futures/{symbol}"
     )
     return Decision(direction, levels, message, context)
+
+
+def cycle_id(symbol, now, decision, policy="baseline"):
+    week = monday(now)
+    if policy == "baseline":
+        return f"{symbol}:{week}"
+    cycle = now//DAY*DAY if policy == "daily" else week
+    return f"{symbol}:{policy}:{cycle}:{decision.setup.confirmed}"

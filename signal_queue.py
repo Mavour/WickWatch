@@ -23,6 +23,10 @@ CREATE TABLE IF NOT EXISTS entry_rejections(
  seq INTEGER PRIMARY KEY, id TEXT NOT NULL, stamp INTEGER NOT NULL,
  quote_id INTEGER NOT NULL, reason TEXT NOT NULL, UNIQUE(id,stamp,quote_id,reason));
 CREATE INDEX IF NOT EXISTS entry_rejections_id ON entry_rejections(id,seq DESC);
+CREATE TABLE IF NOT EXISTS crt_shadow(
+ id TEXT PRIMARY KEY, symbol TEXT NOT NULL, policy TEXT NOT NULL, reclaim INTEGER NOT NULL,
+ first_seen INTEGER NOT NULL, last_seen INTEGER NOT NULL, code TEXT NOT NULL, executable_at INTEGER,
+ expires INTEGER);
 CREATE TRIGGER IF NOT EXISTS execution_event_immutable BEFORE UPDATE OF
  event_id,signal_id,symbol,kind,payload,recorded_at ON execution_events
  BEGIN SELECT RAISE(ABORT,'immutable execution event'); END;
@@ -40,15 +44,33 @@ def reject(db, key, now, reason, quote=None):
                (key,now,getattr(quote,"sequence",0) or getattr(quote,"time",0),reason))
 
 
+def observe_crt(db, symbol, now, bars, book, tick, *, live=None, rules=None, baseline=None):
+    from strategy import cycle_id, evaluate
+    for policy, decision in (
+        ("multi",baseline if baseline is not None else evaluate(symbol,now,bars,book,tick,live=live,rules=rules)),
+        ("daily",evaluate(symbol,now,bars,book,tick,live=live,rules=rules,daily=True))
+    ):
+        if decision.setup is None:
+            continue
+        key = cycle_id(symbol,now,decision,policy)
+        db.execute("INSERT INTO crt_shadow VALUES (?,?,?,?,?,?,?,?,?) ON CONFLICT(id) DO UPDATE SET "
+                   "last_seen=excluded.last_seen,code=excluded.code,expires=excluded.expires,"
+                   "executable_at=COALESCE(crt_shadow.executable_at,excluded.executable_at)",
+                   (key,symbol,policy,decision.setup.confirmed,now,now,decision.code,
+                    now if decision.message else None,decision.setup.expires))
+
+
 def candidate(db, key, symbol, now, decision, invalid):
     setup = decision.setup
     if decision.code in invalid:
         if db.execute("DELETE FROM entry_candidates WHERE id=?",(key,)).rowcount:
             reject(db,key,now,"EXPIRED" if decision.code=="RETEST_EXPIRED" else decision.code)
         return
-    if setup and setup.retest is not None and now <= setup.expires and decision.code != "LOW_RR" and not db.execute(
-            "SELECT 1 FROM execution_events WHERE event_id=? UNION ALL SELECT 1 FROM paper_signals WHERE id=?",
-            (key+":ENTRY_READY",key)).fetchone():
+    if setup and setup.retest is not None and now <= setup.expires and decision.code != "LOW_RR":
+        if db.execute("SELECT 1 FROM execution_events WHERE event_id=? UNION ALL "
+                      "SELECT 1 FROM paper_signals WHERE id=?",(key+":ENTRY_READY",key)).fetchone():
+            reject(db,key,setup.retest,"WEEKLY_ID_USED")
+            return
         db.execute("INSERT INTO entry_candidates VALUES (?,?,?,?,?) ON CONFLICT(id) DO UPDATE "
                    "SET reclaim=excluded.reclaim,retest=excluded.retest,expires=excluded.expires "
                    "WHERE excluded.reclaim>entry_candidates.reclaim",
@@ -82,7 +104,7 @@ class SignalPublisher:
         return put(db, key, symbol, "ENTRY_READY", event, now)
 
 
-def publish(db, key, symbol, now, decision, venue_fee=None):
+def publish(db, key, symbol, now, decision, venue_fee=None, *, notify=True):
     if db.execute("SELECT 1 FROM paper_signals WHERE id=? UNION ALL "
                   "SELECT 1 FROM deliveries WHERE id=?",(key,key)).fetchone():
         return False
@@ -90,8 +112,8 @@ def publish(db, key, symbol, now, decision, venue_fee=None):
         return False
     db.execute("INSERT OR IGNORE INTO alert_info VALUES (?,?,?,?,?,1,0)",
                (key,symbol,now,decision.code,decision.setup.confirmed))
-    db.execute("INSERT INTO execution_notices(id,trade_id,event,note) VALUES (?,?,'ENTRY_READY',?)",
-               (key,key,decision.message))
+    db.execute("INSERT INTO execution_notices(id,trade_id,event,note,done) VALUES (?,?,'ENTRY_READY',?,?)",
+               (key,key,decision.message,int(not notify)))
     db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
     return True
 

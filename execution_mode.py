@@ -25,12 +25,15 @@ class Mode:
     daily_loss: Decimal = Decimal(0)
     leverage: int = 0
     fee: Decimal = Decimal(0)
+    managed: bool = False
 
 
 def load(now=None):
     name = os.getenv("EXECUTION_MODE","paper").strip().lower()
     if name == "paper":
         return Mode("paper","telegram.sqlite")
+    if name == "live":
+        raise ValueError("LIVE locked")
     if name not in ("demo","live"):
         raise ValueError("EXECUTION_MODE must be paper, demo or live")
     prefix = "BINANCE_" + name.upper() + "_"
@@ -46,20 +49,12 @@ def load(now=None):
     current = int(time.time()) if now is None else now
     if not 0 < activation <= current:
         raise ValueError("Explicit activation timestamp required")
-    if name == "live" and (os.getenv("LIVE_TRADING_ENABLED") != "true"
-            or os.getenv("LIVE_DEMO_VERIFIED") != "true"
-            or os.getenv("LIVE_OWNER_APPROVAL") != f"{owner}:{account}:{activation}"):
-        raise ValueError("LIVE locked")
-    values = [Decimal(os.environ[prefix+suffix]) for suffix in
-              ("RISK_FRACTION","EXPOSURE_FRACTION","DAILY_LOSS_FRACTION","TAKER_FEE")]
-    leverage = int(os.environ[prefix+"MAX_LEVERAGE"])
-    if not all(v.is_finite() and 0 < v <= 1 for v in values[:3]) or not (
-            values[3].is_finite() and 0 <= values[3] < 1 and 1 <= leverage <= 125):
-        raise ValueError("Invalid venue risk limits")
-    rest, stream = (("https://demo-fapi.binance.com","wss://demo-fstream.binance.com") if name == "demo"
-                    else ("https://fapi.binance.com","wss://fstream.binance.com"))
+    fee = Decimal(os.getenv(prefix+"TAKER_FEE",".0005"))
+    if not fee.is_finite() or not 0 <= fee < 1:
+        raise ValueError("Invalid DEMO taker fee")
+    rest, stream = "https://demo-fapi.binance.com","wss://demo-fstream.binance.com"
     return Mode(name,f"telegram-{name}.sqlite",rest,stream,key,secret,account,activation,
-                *values[:3],leverage,values[3])
+                Decimal(".01"),Decimal(".0267"),Decimal(".02"),50,fee,True)
 
 
 def bind(db, mode):
@@ -92,7 +87,7 @@ def verify_switch(path):
                     "SELECT 1 FROM execution_events WHERE consumed_at IS NULL LIMIT 1").fetchone():
                 raise ValueError(f"Outstanding events in {name}")
             if "venue_orders" in exists and db.execute("SELECT 1 FROM venue_orders "
-                    "WHERE status IN ('INTENT','NEW','PARTIALLY_FILLED','TRIGGERING','MISSING_UNCONFIRMED') LIMIT 1").fetchone():
+                    "WHERE status IN ('INTENT','NEW','PARTIALLY_FILLED','TRIGGERING','TRIGGERED','MISSING_UNCONFIRMED') LIMIT 1").fetchone():
                 raise ValueError(f"Outstanding venue orders in {name}")
 
 

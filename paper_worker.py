@@ -11,7 +11,7 @@ import execution_mode
 from binance_futures import BinanceError, FuturesREST
 from binance_execution import BinanceExecution, SCHEMA as VENUE_SCHEMA
 from venue_stream import AccountStream
-from paper import PaperExecution, entry_budget
+from paper import PaperExecution, daily_blocked, entry_budget, equity
 from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
 import signal_queue
@@ -42,6 +42,7 @@ def process(db, symbol, rules, now, bars, live, book, execution):
     key = f"{symbol}:{monday(now)}"
     with db:
         db.execute("BEGIN IMMEDIATE")
+        signal_queue.observe_crt(db,symbol,now,bars,book,rules.tick,live=live,rules=rules,baseline=decision)
         candidate = db.execute("SELECT reclaim,retest,expires FROM entry_candidates "
                                "JOIN watchlist USING(symbol) WHERE id=?",(key,)).fetchone()
         if decision.setup and decision.code == "PRE_ENTRY_SL":
@@ -72,12 +73,14 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
         else:
             _,note = atr_guard.observe(db,key,now,bars,setup,paper=False)
             note += context_log.observe(db,key,symbol,now,bars,book,decision,venue=True)
-            signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note),venue_fee=mode.fee)
+            signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note),venue_fee=mode.fee,
+                                 notify=not mode.managed)
         db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
     budget,cash = entry_budget(db, now)
     target = decision.levels.high if setup.side == 1 else decision.levels.low
-    check = executable_entry(book,now,setup,target,rules.tick,rules=rules,risk_budget=budget,cash=cash,db=db,settings_now=now)
+    check = executable_entry(book,now,setup,target,rules.tick,rules=rules,risk_budget=budget,cash=cash,
+                             db=db,settings_now=now,equity=equity(db,now),tp1=decision.levels.mid)
     if check.reason != "OK":
         signal_queue.reject(db,key,now,check.reason,book)
         return
@@ -86,6 +89,8 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
     if filtered:
         signal_queue.reject(db,key,now,"ATR_FILTERED",book)
     else:
+        note += (f"\nEstimasi {check.margin_mode} {check.leverage}× · margin {check.margin:.4f} USDT"
+                 f" · risiko stres {check.quantity*check.loss_per_unit:.4f} USDT")
         signal_queue.publish(db,key,symbol,now,add_atr_note(decision,note))
     db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
 
@@ -113,7 +118,7 @@ def flush_notices(db, send, mode="paper"):
 
 def run(db, feed, execution=None, api=None):
     execution = execution or PaperExecution()
-    rules, cache, refresh, sync_at, offset = {}, {}, 0, 0, 0
+    rules, cache, refresh, sync_at, offset, equity_at = {}, {}, 0, 0, 0, 0
     due, seen, current, reconciliation = {}, {}, {}, {}
     while True:
         wall = time.time()
@@ -126,7 +131,11 @@ def run(db, feed, execution=None, api=None):
         symbols = [r[0] for r in db.execute(
             "SELECT DISTINCT symbol FROM paper_signals JOIN paper_trades USING(id) "
             "WHERE status IN ('PENDING','WAIT_FILL','OPEN','TP1_PARTIAL') "
-            "UNION SELECT symbol FROM entry_candidates")]
+            "UNION SELECT symbol FROM entry_candidates "
+            "UNION SELECT symbol FROM crt_shadow JOIN watchlist USING(symbol) "
+            "WHERE policy IN ('daily','multi') AND executable_at IS NULL AND expires>=? "
+            "AND code IN ('WAIT_EXECUTABLE','STALE_QUOTE','QUOTE_BEFORE_RETEST','PRICE_OUTSIDE_ZONE',"
+            "'WIDE_SPREAD','LOW_RR','LOW_DEPTH','MIN_NOTIONAL','SLIPPAGE_OUTSIDE_ZONE')",(now,))]
         feed.subscribe(symbols)
         health = signal_queue.get(db,"health",{})
         health.update(worker=int(wall), ws=feed.connected.copy(),
@@ -143,6 +152,13 @@ def run(db, feed, execution=None, api=None):
                     if symbol in rules and wall >= reconciliation.get(symbol,0):
                         reconciliation[symbol] = wall+5
                         execution.recover(db,symbol,int(time.time()),rules[symbol])
+            if wall >= equity_at:
+                equity_at = wall+15
+                if api:
+                    execution.budget(db,api.call("account"),now, enforce=False)
+                else:
+                    with db:
+                        daily_blocked(db,now)
             if symbols and wall >= sync_at:
                 server = (api.call("time") if api else bot.market("v1/time"))["serverTime"]/1000
                 offset = server-time.time()
@@ -211,7 +227,7 @@ def main():
     api = FuturesREST(mode) if mode.name != "paper" else None
     if args.check_account:
         if not api:
-            parser.error("--check-account requires demo or live mode")
+            parser.error("--check-account requires demo mode")
         from contextlib import closing
         import sqlite3
         try:

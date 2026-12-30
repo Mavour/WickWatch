@@ -1,10 +1,10 @@
 # Memperbarui WickWatch di VPS · PAPER / SHADOW
 
-Panduan ini mengasumsikan instalasi Ubuntu dengan dua proses PM2 yang sudah ada, wickwatch dan wickwatch-paper. Jalankan sebagai user pemilik proses. Walk-forward hanya alat offline dan hasilnya sudah tersedia di GitHub. Tidak perlu mengunduh ulang arsip di VPS.
+Jalankan dari `ubuntu@VM-13-17-ubuntu:~/futures/WickWatch` sebagai pemilik dua proses PM2 yang sudah ada, wickwatch dan wickwatch-paper. Replay tidak diperlukan saat deployment.
 
 ## 1. Periksa instalasi
 
-Di Telegram, lihat /health dan /positions. Pastikan mode PAPER. Gunakan /pause, lalu tunggu sampai tidak ada posisi terbuka, order pending atau kandidat aktif. Pastikan /setting → ATR memakai SHADOW. Konfigurasi tersimpan bertahan setelah update.
+Di Telegram, lihat /health dan /positions. Pastikan mode PAPER. Gunakan /pause, lalu tunggu sampai posisi terbuka, entry pending, dan kandidat aktif selesai. Pastikan ATR dan Order Flow memakai SHADOW di /setting. Database dan konfigurasi existing dipakai kembali.
 
 ~~~bash
 cd ~/futures/WickWatch
@@ -48,9 +48,10 @@ Jalankan sebagai satu blok. Jika ada kesalahan, jangan lanjut ke restart. Simpan
 cd ~/futures/WickWatch &&
 pm2 restart wickwatch &&
 pm2 restart wickwatch-paper &&
-pm2 list
+pm2 status wickwatch &&
+pm2 status wickwatch-paper
 ~~~
 
-Cek /health, /positions dan /setting. Pastikan kedua proses online dan mode PAPER. Pilih SHADOW untuk ATR, Session Context, Reaction Quality, Relative Strength, dan News Risk. Aturan exit batas Monday serta retest ketat hanya tersedia dalam replay. Tidak ada sakelar untuk mengaktifkannya di bot. Gunakan /resume jika pemeriksaan selesai dan Anda ingin membuka kembali entry PAPER.
+Cek /health, /risk, /positions, dan /setting. Pastikan dua proses online, mode PAPER, saldo dan histori sesuai, serta worker menerima quote saat kandidat aktif. Monday multi-setup dan Daily CRT berada di SHADOW. Gunakan /resume untuk melanjutkan forward PAPER setelah pemeriksaan.
 
 Jika worker bermasalah, biarkan entry dijeda. Periksa log lokal dengan pm2 logs wickwatch --lines 40 --nostream dan pm2 logs wickwatch-paper --lines 40 --nostream. Jangan menimpa jurnal berjalan dengan backup lama.

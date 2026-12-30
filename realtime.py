@@ -26,6 +26,7 @@ class Rules:
     step: D
     minimum: D
     notional: D
+    maximum: D = D("Infinity")
 
 
 def contracts(items):
@@ -48,7 +49,8 @@ def contracts(items):
         minimum = max(D(f["minQty"]) for f in lot)
         notional = D(raw_notional)
         if units and minimum > 0 and notional > 0:
-            result[symbol] = Rules(ticks[symbol], D(lcm(*units))/scale, minimum, notional)
+            maximum = min(D(f.get("maxQty","Infinity")) for f in lot)
+            result[symbol] = Rules(ticks[symbol], D(lcm(*units))/scale, minimum, notional,maximum)
     return result
 
 
