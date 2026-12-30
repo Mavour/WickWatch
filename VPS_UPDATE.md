@@ -31,8 +31,16 @@ Jalankan sebagai satu blok. Jika ada kesalahan, jangan lanjut ke restart. Simpan
   mkdir -p "$HOME/wickwatch-backups"
   backup="$HOME/wickwatch-backups/telegram-$(date -u +%Y%m%dT%H%M%SZ).sqlite"
   git rev-parse HEAD
-  sqlite3 telegram.sqlite ".backup '$backup'"
-  test "$(sqlite3 "$backup" 'PRAGMA quick_check;')" = ok
+  .venv/bin/python - "$backup" <<'PY'
+import sqlite3
+import sys
+
+with sqlite3.connect("file:telegram.sqlite?mode=ro", uri=True) as source:
+    with sqlite3.connect(sys.argv[1]) as backup:
+        source.backup(backup)
+        if backup.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+            raise SystemExit("Backup gagal quick_check")
+PY
   echo "$backup"
   git pull --ff-only origin main
   git log -1 --oneline

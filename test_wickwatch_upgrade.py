@@ -8,7 +8,8 @@ from paper import daily_blocked, daily_equity_key
 from risk import executable_entry
 import settings_store
 import signal_queue
-from strategy import cycle_id
+from strategy import DAY, STEP, cycle_id, evaluate
+from test_bot import add, setup
 from test_venue import scenario
 from test_venue_recovery import open_scenario
 from test_worker import RULES, sample
@@ -214,3 +215,32 @@ def test_paper_risk_cap_tracks_equity_and_rejects_min_notional():
     check = executable_entry(book,book.time,d.setup,d.levels.high,RULES.tick,rules=expensive,
                              db=db,equity=D(15),risk_budget=D(".15"),cash=D(15),tp1=d.levels.mid)
     assert check.reason=="MIN_NOTIONAL"
+
+
+def test_new_retests_are_scanned_tuesday_through_friday():
+    bars,book,_ = sample()
+    keys = set()
+    for delay in range(4):
+        sequence = add(bars[:768],delay*DAY//STEP,104,101,102)
+        sequence.extend(b._replace(end=b.end+delay*DAY) for b in bars[768:])
+        fresh = replace(book,time=book.time+delay*DAY+1)
+        decision = evaluate("METUSDT",fresh.time,sequence,fresh,RULES.tick,rules=RULES)
+        assert decision.code=="LONG"
+        keys.add(cycle_id("METUSDT",fresh.time,decision))
+        stale = replace(fresh,time=fresh.time-4)
+        assert evaluate("METUSDT",fresh.time,sequence,stale,RULES.tick,rules=RULES).code=="STALE_QUOTE"
+    assert len(keys)==1
+
+
+def test_daily_crt_reclaims_the_previous_day_range_independently():
+    bars = setup()[:768]
+    bars[-1] = bars[-1]._replace(low=D(95),high=D(120))
+    add(bars,96,110,100,105)
+    add(bars,16,102,99,101)
+    add(bars,1,101,100,"100.1")
+    _,book,_ = sample()
+    book = replace(book,time=bars[-1].end+1)
+    weekly = evaluate("METUSDT",book.time,bars,book,RULES.tick,rules=RULES)
+    daily = evaluate("METUSDT",book.time,bars,book,RULES.tick,rules=RULES,daily=True)
+    assert weekly.code=="NO_SWEEP"
+    assert daily.code=="LONG" and daily.levels.low==D(100)
