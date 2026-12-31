@@ -27,6 +27,8 @@ ENDPOINTS = {
     "ticker": ("GET","/fapi/v2/ticker/price","public"),
     "info": ("GET","/fapi/v1/exchangeInfo","public"),
     "klines": ("GET","/fapi/v1/klines","public"),
+    "agg_trades": ("GET","/fapi/v1/aggTrades","public"),
+    "funding_history": ("GET","/fapi/v1/fundingRate","public"),
     "account": ("GET","/fapi/v3/account","signed"),
     "config": ("GET","/fapi/v1/accountConfig","signed"),
     "symbol": ("GET","/fapi/v1/symbolConfig","signed"),

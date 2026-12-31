@@ -122,6 +122,10 @@ def set_value(db, key, value):
                (key, json.dumps(value, default=str)))
 
 
+def monday_enabled(db):
+    return get(db,"strategy:MONDAY_CRT","PAPER") == "PAPER"
+
+
 class SignalPublisher:
     def accept(self, db, key, symbol, now, decision, *, evaluated_at=None, venue_fee=None):
         s = decision.setup
@@ -130,7 +134,7 @@ class SignalPublisher:
         gross = reward/risk
         net = (net_rr(s.quote,s.stop,target,s.side,db=db,now=now) if venue_fee is None else
                (reward-venue_fee*(s.quote+target))/(risk+venue_fee*(s.quote+s.stop)))
-        event = dict(signal_id=key, strategy_version=VERSION, symbol=symbol, direction=decision.code,
+        event = dict(signal_id=key, strategy_id="MONDAY_CRT", strategy_version=VERSION, symbol=symbol, direction=decision.code,
                      signal_timestamp=evaluated_at if evaluated_at is not None else now,
                      valid_until=s.expires, entry_reference=s.quote, entry_min=s.entry_min,
                      entry_max=s.entry_max, stop_loss=s.stop, tp1=decision.levels.mid, tp2=target,
@@ -140,6 +144,8 @@ class SignalPublisher:
 
 
 def publish(db, key, symbol, now, decision, venue_fee=None, *, notify=True, sizing=None):
+    if not monday_enabled(db):
+        return False
     if db.execute("SELECT 1 FROM paper_signals WHERE id=? UNION ALL "
                   "SELECT 1 FROM deliveries WHERE id=?",(key,key)).fetchone():
         return False
@@ -191,6 +197,9 @@ def consume(db, now):
         for key, in db.execute("SELECT id FROM paper_trades JOIN paper_signals USING(id) "
                                "WHERE status IN ('PENDING','WAIT_FILL') AND expires<?",(now,)).fetchall():
             terminate_pending(db,key,"EXPIRED",now,"Batas entry lewat sebelum fill")
+        if not monday_enabled(db):
+            for key, in db.execute("SELECT id FROM paper_trades WHERE status IN ('PENDING','WAIT_FILL')").fetchall():
+                terminate_pending(db,key,"CANCELLED",now,"STRATEGY_DISABLED")
 
 
 def terminate_pending(db,key,status,now,reason):

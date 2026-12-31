@@ -150,11 +150,15 @@ class PaperExecution:
         with db:
             db.execute("BEGIN IMMEDIATE")
             rows = db.execute(
-                "SELECT s.*,t.status,t.filled_at,t.entry,t.qty,t.remaining,t.checked,t.funded,"
+                "SELECT s.id,s.symbol,s.side,s.sent_at,s.price,s.stop,s.tp1,s.tp2,s.confirmed,s.expires,"
+                "t.status,t.filled_at,t.entry,t.qty,t.remaining,t.checked,t.funded,"
                 "t.taker,t.slip,t.rate,t.reason FROM paper_signals s JOIN paper_trades t USING(id) "
                 "WHERE s.symbol=? AND t.status IN ('PENDING','WAIT_FILL','OPEN','TP1_PARTIAL') ORDER BY sent_at,id",
                 (symbol,)).fetchall()
             for row in rows:
+                if row[10] in ("PENDING","WAIT_FILL") and not signal_queue.monday_enabled(db):
+                    signal_queue.terminate_pending(db,row[0],"CANCELLED",now,"STRATEGY_DISABLED")
+                    continue
                 self._advance(db, row, now, decision, bars, quote, live, rules, emit)
             if rules:
                 daily_blocked(db,now)

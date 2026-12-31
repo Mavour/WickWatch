@@ -9,6 +9,8 @@ import json
 from paper import balance, daily_equity_key, equity, ledger
 from risk import MARGIN_FRACTION, STOP_STRESS, limits, settings
 import signal_queue
+import shadow_signals
+from donchian import MONDAY, STRATEGIES, VERSION as DONCHIAN_VERSION
 from strategy import DAY, WEEK, WITA
 
 
@@ -125,11 +127,29 @@ def stats(db, now, window):
     rows = db.execute("""SELECT id,status,risk,filled_at,symbol FROM paper_signals
         JOIN paper_trades USING(id) WHERE COALESCE(sent_at,0)>=?
         ORDER BY closed_at,id""", (cutoff,)).fetchall()
-    lines = [f"<b>Statistik {signal_queue.get(db,'venue',['paper'])[0].upper()} · {window}</b>\n" + metrics(db, rows)]
-    for symbol in sorted({r[4] for r in rows}):
-        lines.append(f"<b>{escape(symbol)}</b>\n" + metrics(db, [r for r in rows if r[4] == symbol]))
-    lines.append("Periode berdasarkan waktu sinyal. P&amp;L dan drawdown saldo closed dihitung dari trade "
-                 "CLOSED terverifikasi. Breakeven masuk sampel tanpa dihitung sebagai win. TP1 pada posisi open belum dihitung.")
+    rejects = db.execute("SELECT count(DISTINCT id) FROM entry_rejections WHERE stamp>=?",(cutoff,)).fetchone()[0]
+    lines = [f"<b>Statistik · {window}</b>"]
+    venue = signal_queue.get(db,"venue",["paper"])[0].upper()
+    lines.append(f"<b>MONDAY CRT · {venue} · {signal_queue.VERSION}</b>\n" + metrics(db, rows)
+                 + f"\nKandidat dengan penolakan {rejects}")
+    for sid, spec in STRATEGIES.items():
+        (signals, fills, rejected, n), closed, fees, carry, stress_cost = shadow_signals.results(db,sid,cutoff)
+        up = sum(p for p,_ in closed if p > 0)
+        down = -sum(p for p,_ in closed if p < 0)
+        pf = f"{up/down:.2f}" if down else ("∞" if up else "—")
+        net, peak, dd = D(0), D(0), D(0)
+        for pnl,_ in closed:
+            net += pnl
+            peak = max(peak,net)
+            dd = max(dd,peak-net)
+        wr = f"{sum(p>0 for p,_ in closed)/n:.1%}" if n else "—"
+        exp = f"{sum(p/r for p,r in closed)/n:+.2f}R" if n else "—"
+        lines.append(f"<b>{spec.badge} · SHADOW · {DONCHIAN_VERSION}</b>\n"
+                     f"Sinyal {signals} · Fill {fills} · Rejected {rejected or 0} · Closed {n or 0}\n"
+                     f"Net {net:+.4f} · Max DD {dd:.4f} USDT · Win {wr} · PF {pf} · Expectancy {exp}\n"
+                     f"Fee {fees:.4f} · Funding {carry:+.4f} USDT\n"
+                     f"Net stres estimasi {net-stress_cost:+.4f} USDT (fill yang sama)")
+    lines.append("P&amp;L dan drawdown memakai trade closed. Biaya termasuk entry yang masih terbuka.")
     return "\n\n".join(lines)
 
 

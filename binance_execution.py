@@ -185,7 +185,8 @@ class BinanceExecution:
 
     def advance(self, db, symbol, now, decision, bars, quote, live=None, rules=None):
         self.recover(db,symbol,now,rules)
-        if signal_queue.get(db,"paused",False) or signal_queue.get(db,"venue_block"):
+        if (not signal_queue.monday_enabled(db) or signal_queue.get(db,"paused",False)
+                or signal_queue.get(db,"venue_block")):
             return []
         if self.stream is not None and not self.stream.connected:
             return []

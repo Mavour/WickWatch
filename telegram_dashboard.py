@@ -7,7 +7,7 @@ from html import escape
 import json
 
 from paper import balance, daily_equity_key, ledger
-from reporting import reply, stamp, trade_detail
+from reporting import reply, stamp, stats as strategy_stats, trade_detail
 from display import REASONS
 import signal_queue
 from strategy import DAY, WITA
@@ -97,9 +97,12 @@ def execution_card(db,key,event,note,venue):
                            (key,)).fetchone()
         if ready:
             setup = json.loads(ready[0])
-            rows += [row("Zona entry",f"{price(setup['entry_min'])} - {price(setup['entry_max'])}"),
+            rows += [row("Timeframe","4H / 15m"),
+                     row("Zona entry",f"{price(setup['entry_min'])} - {price(setup['entry_max'])}"),
+                     row("R:R TP2 bruto",f"{D(setup['rr_gross']):.2f}R"),
                      row("R:R TP2 net estimasi",f"{D(setup['rr_net']):.2f}R"),
-                     row("Valid sampai",stamp(setup["valid_until"]))]
+                     row("Valid sampai",stamp(setup["valid_until"])),
+                     row("Invalidasi","SL / TP1, reclaim hilang, atau expiry")]
     if lev is not None or margin is not None:
         rows += [row("Leverage"+(" estimasi" if estimated else ""),f"CROSS {lev}x" if lev else "N/A"),
                  row("Margin estimasi USDT" if estimated else "Margin awal USDT",fmt(margin))]
@@ -118,8 +121,9 @@ def execution_card(db,key,event,note,venue):
         }.get(data["note"],REASONS.get(data["note"],data["note"]))
         rows.append(("Alasan",reason,AMBER))
     mode = f"{venue.upper()} MODE"
-    view = card(mode,title,f"{symbol} {direction}  ·  {stamp(data.get('stamp') or sent)}",
+    view = card(mode,title,f"MONDAY CRT · {symbol} {direction}  ·  {stamp(data.get('stamp') or sent)}",
                 rows,[[("Detail",f"ui:trade {key}"),*HOME]])
+    view.caption = "MONDAY CRT · "+view.caption
     if cancelled:
         view.caption += "\n"+reason
     elif name == "ENTRY_READY" and note.startswith("["):
@@ -280,7 +284,7 @@ def show(db,now,arg="menu"):
     mode = f"{venue.upper()} MODE"
     try:
         if command=="menu":
-            return card(mode,"WickWatch","Monday CRT  /  pusat kendali",[],MENU)
+            return card(mode,"WickWatch","Pusat kendali",[],MENU)
         if command=="positions":
             return position(db,now,venue,mode,args[0] if args else "0")
         if command=="position_detail" and len(args)==2:
@@ -294,6 +298,9 @@ def show(db,now,arg="menu"):
             return history(db,mode,args[1],date.fromisoformat(args[0]))
         if command=="calendar":
             return calendar_view(db,mode,now,args[0] if args else "")
+        if command=="strategy_stats" and len(args)==1 and args[0] in PERIODS:
+            return View(strategy_stats(db,now,args[0]),
+                        [[(p,f"ui:strategy_stats {p}") for p in PERIODS],HOME])
         if command=="stats" and len(args)==2 and args[0] in PERIODS:
             window,raw = args
             trades = closed(db,now-PERIODS[window]*DAY if PERIODS[window] else 0,now+1)
@@ -302,7 +309,8 @@ def show(db,now,arg="menu"):
             stats,curve = performance(x for x in trades.values() if not page or x[0]==symbols[page])
             filters = [(p,f"ui:stats {p} 0") for p in PERIODS]
             return card(mode,"Statistik",f"{window.upper()}  /  {symbols[page] or 'Semua aset'}  /  net closed",stats,
-                        [filters,nav(f"stats {window}",page,len(symbols),f"{page+1}/{len(symbols)}"),HOME],curve=curve)
+                        [filters,nav(f"stats {window}",page,len(symbols),f"{page+1}/{len(symbols)}"),
+                         [("Per strategi",f"ui:strategy_stats {window}")],HOME],curve=curve)
         if command=="dashboard":
             items = positions(db)
             if venue=="paper":
@@ -321,14 +329,14 @@ def show(db,now,arg="menu"):
                 if account.get("stamp"):
                     rows.append(row("Umur snapshot",f"{max(0,now-account['stamp'])}s"))
             rows.append(row("Posisi terbuka",len(items)))
-            return card(mode,"Dashboard","Monday CRT  /  USDT",rows,
-                        [[("Posisi","ui:positions"),("Refresh","ui:dashboard")],HOME])
+            return card(mode,"Dashboard","USDT",rows,
+                        [[("Posisi","ui:positions"),("Strategi","ui:strategy_stats all"),("Refresh","ui:dashboard")],HOME])
         if command=="settings":
             buttons = [[("Terapkan Profil $15","cfg:apply15"),("Pengaturan","cfg:home")]] if venue=="paper" else []
             if buttons and signal_queue.get(db,PENDING_PROFILE):
                 buttons.append([("Batalkan profil tertunda","cfg:cancel15")])
             return card(mode,"Pengaturan","Profil efektif dan parameter CRT",[],
-                        buttons+[[("Detail risiko","ui:risk")],HOME])
+                        buttons+[[("Strategies","cfg:strategies"),("Detail risiko","ui:risk")],HOME])
         if command=="health":
             health = signal_queue.get(db,"health",{})
             fresh = 0<=now-health.get("worker",0)<=30

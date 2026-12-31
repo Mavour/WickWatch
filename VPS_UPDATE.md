@@ -47,6 +47,7 @@ PY
   .venv/bin/python -m pip install -r requirements-paper.txt pytest
   .venv/bin/python -m pytest -q
   .venv/bin/python paper_worker.py --probe
+  .venv/bin/python paper_worker.py --probe-shadow
 )
 ~~~
 
@@ -61,6 +62,8 @@ pm2 status wickwatch-paper
 ~~~
 
 Cek /health, /risk, /positions, dan /setting. Pastikan dua proses online, mode PAPER, saldo dan histori sesuai, serta worker menerima quote saat kandidat aktif. Monday multi-setup dan Daily CRT berada di SHADOW. Gunakan /resume untuk melanjutkan forward PAPER setelah pemeriksaan.
+
+Di /setting → Strategies, periksa MONDAY CRT dalam mode PAPER dan kedua Donchian dalam SHADOW. Gunakan /stats atau tombol Strategi di Dashboard. Call Donchian pertama membutuhkan candle tertutup yang memenuhi setup dan quote setelah close. Cek ringkasan harian untuk penolakan market, risiko, sizing, dan delivery.
 
 Jika worker bermasalah, biarkan entry dijeda. Periksa log lokal dengan pm2 logs wickwatch --lines 40 --nostream dan pm2 logs wickwatch-paper --lines 40 --nostream. Jangan menimpa jurnal berjalan dengan backup lama.
 

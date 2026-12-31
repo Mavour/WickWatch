@@ -128,8 +128,10 @@ def simulate(symbol,bars,left,right,rules,threshold=None,observations=None,*,exp
         closes = dict(db.execute("SELECT id,closed_at FROM paper_trades"))
         experiment.outcomes = [dict(id=key,closed_at=closes[key],pnl=str(pnl),risk=str(risk),reason=reason)
                                for key,pnl,risk,reason in outcomes]
-        experiment.journal = {table:db.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
-                              for table in ("paper_signals","paper_trades","paper_fills","paper_margin")}
+        experiment.journal = {}
+        for table in ("paper_signals","paper_trades","paper_fills","paper_margin"):
+            columns = ",".join(row[1] for row in db.execute(f"PRAGMA table_info({table})"))
+            experiment.journal[table] = db.execute(f"SELECT {columns} FROM {table} ORDER BY rowid").fetchall()
         experiment.journal["events"] = db.execute("SELECT event_id,payload FROM execution_events ORDER BY rowid").fetchall()
     db.close()
     return result,wins,filtered

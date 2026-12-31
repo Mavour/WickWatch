@@ -16,6 +16,8 @@ from risk import executable_entry
 from realtime import PublicFeed, contracts, parse_book
 import signal_queue
 import settings_store
+import shadow_signals
+from donchian import SYMBOLS as SHADOW_SYMBOLS
 import atr_guard
 import context_log
 from strategy import STEP, evaluate, monday
@@ -86,6 +88,10 @@ def promote(db,key,symbol,now,book,rules,decision,candidate,mode=None,bars=(),*,
         return
     if not decision.message or setup.retest != retest:
         signal_queue.reject(db,key,now,decision.code,book)
+        return
+    if not signal_queue.monday_enabled(db):
+        shadow_signals.monday_observation(db,symbol,now,decision)
+        db.execute("DELETE FROM entry_candidates WHERE id=?",(key,))
         return
     if signal_queue.get(db,"paused",False):
         signal_queue.reject(db,key,now,"PAUSED",book)
@@ -239,6 +245,7 @@ def notify_loop(path, send, stop, mode="paper"):
         while not stop.is_set():
             try:
                 flush_notices(db,send,mode)
+                shadow_signals.flush(db,send,bot.deliver)
             except sqlite3.OperationalError as exc:
                 print("Paper notice database:",type(exc).__name__)
             stop.wait(0.5)
@@ -248,8 +255,27 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--db")
     parser.add_argument("--probe",action="store_true",help="Read public market data and exit. No database or Telegram.")
+    parser.add_argument("--probe-shadow",action="store_true",help="Check public mainnet data used by Donchian.")
     parser.add_argument("--check-account",action="store_true",help="Read-only checks, no order placement.")
     args = parser.parse_args()
+    if args.probe_shadow:
+        public = FuturesREST(execution_mode.Mode("paper","","https://fapi.binance.com"))
+        try:
+            now = int(time.time())
+            available = contracts(public.call("info")["symbols"])
+            if set(SHADOW_SYMBOLS)-available.keys():
+                raise ValueError("Missing Donchian filters")
+            for symbol in SHADOW_SYMBOLS:
+                for interval, seconds in (("1h",3600),("4h",14400)):
+                    end = now//seconds*seconds
+                    shadow_signals.candles(public,symbol,interval,seconds,end,2)
+                parse_book(public.call("book",symbol=symbol))
+                if not public.call("funding_history",symbol=symbol,limit=1):
+                    raise ValueError("Missing funding history")
+        except (BinanceError, ValueError, KeyError, ArithmeticError) as exc:
+            raise SystemExit(f"Donchian SHADOW probe failed ({type(exc).__name__})") from None
+        print("Donchian SHADOW · mainnet filters, closed candles, quotes and funding available")
+        return
     mode = execution_mode.load()
     path = args.db or mode.database
     if mode.name != "paper" and args.db and args.db != mode.database:
@@ -312,6 +338,8 @@ def main():
             threading.Thread(target=context_log.collect,args=(path,feed.stop,bot.market,mode.name),
                              daemon=True).start()
             threading.Thread(target=notify_loop,args=(path,bot.telegram_sender(mode.name),feed.stop,mode.name),
+                             daemon=True).start()
+            threading.Thread(target=shadow_signals.run,args=(path,feed.stop,SHADOW_SYMBOLS),
                              daemon=True).start()
             try:
                 run(db,feed,execution,api)

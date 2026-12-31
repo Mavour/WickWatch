@@ -81,9 +81,12 @@ def telegram_alert(message, mode="paper"):
     heading, body = message.split("\n", 1)
     body, url = body.rsplit("\n", 1)
     icon = "🟢" if " LONG " in heading else "🔴"
-    footer = ("TP/SL dipantau dari quote di atas. Simulasi tanpa order." if mode=="paper" else
-              "Entry IOC di akun DEMO. Status fill dan proteksi mengikuti rekonsiliasi Binance.")
-    return (f"{icon} <b>{escape(heading)}</b>\n<b>ENTRY READY</b>\n{escape(body)}\n"
+    footer = {"paper":"TP/SL dipantau dari quote di atas. Simulasi tanpa order.",
+              "shadow":"Observasi simulasi. Tidak mengirim order.",
+              "demo":"Entry IOC di akun DEMO. Status fill dan proteksi mengikuti rekonsiliasi Binance."}[mode]
+    return (f"{icon} <b>{escape(heading)}</b>\n<b>MONDAY CRT · {mode.upper()} · Signal</b>\n"
+            f"<b>{'OBSERVASI' if mode == 'shadow' else 'ENTRY READY'}</b>\n{escape(body)}\n"
+            "TF 4H / 15m · Batal jika SL/TP1 tersentuh sebelum entry, batas range hilang, atau expiry.\n"
             f"<i>{footer}</i>\n"
             f'<a href="{escape(url)}">Buka chart Binance ↗</a>')
 

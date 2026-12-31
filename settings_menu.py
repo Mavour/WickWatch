@@ -5,6 +5,8 @@ import json
 import settings_store as store
 import signal_queue
 from order_flow import STATES
+from donchian import MONDAY, STRATEGIES
+import shadow_signals
 
 
 GROUPS = {
@@ -30,15 +32,40 @@ class View(str):
 
 
 def show(db, now, argument="", *, actor="owner"):
-    if signal_queue.get(db,"venue",["paper"])[0] != "paper":
-        return "Menu ini mengatur PAPER. Konfigurasi venue ada di environment."
-    values = store.load(db,now)
+    venue = signal_queue.get(db,"venue",["paper"])[0]
     parts = argument.split(maxsplit=1)
     key = parts[0] if parts else ""
     back = [("‹ Pengaturan","cfg:home")]
+    if key == "strategies":
+        names = {MONDAY:"MONDAY CRT", **{sid:spec.badge for sid,spec in STRATEGIES.items()}}
+        args = parts[1].split() if len(parts) == 2 else []
+        feedback = ""
+        if args:
+            if len(args) != 2 or args[0] not in names or args[1] not in ("OFF","SHADOW","PAPER"):
+                return "Pilihan strategi tidak dikenal."
+            sid, selected = args
+            if sid != MONDAY and selected == "PAPER":
+                feedback = "PAPER Donchian terkunci. Validasi prospektif 60–90 hari, sampel memadai, net stres positif, PF dan drawdown sehat.\n"
+            else:
+                with db:
+                    signal_queue.set_value(db,f"strategy:{sid}",selected)
+        buttons, rows = [], []
+        for sid, name in names.items():
+            selected = shadow_signals.mode(db,sid)
+            rows.append(f"{name} · {venue.upper() if sid == MONDAY and selected == 'PAPER' else selected}")
+            buttons.append([(name,"cfg:strategies")])
+            buttons.append([(label,f"cfg:strategies {sid} {state}") for label,state in (
+                ("OFF","OFF"),("SHADOW","SHADOW"),
+                (venue.upper() if sid == MONDAY else "🔒 PAPER","PAPER"))])
+        return View("<b>Strategies</b>\n"+feedback+"\n".join(rows),buttons+[back])
+    if venue != "paper":
+        if key in ("","home"):
+            return View(f"<b>{venue.upper()} · Pengaturan</b>",[[("Strategies","cfg:strategies")],[("‹ Menu","ui:menu")]])
+        return "Menu ini mengatur PAPER. Konfigurasi venue ada di environment."
+    values = store.load(db,now)
     if key in ("","home"):
         return View("<b>PAPER · Pengaturan</b>\nPilih pengaturan risiko atau eksekusi.",
-                    [[("Terapkan Profil $15","cfg:apply15")]]
+                    [[("Strategies","cfg:strategies")],[("Terapkan Profil $15","cfg:apply15")]]
                     + ([[("Batalkan profil tertunda","cfg:cancel15")]] if signal_queue.get(db,store.PENDING_PROFILE) else [])
                     + [[(name,f"cfg:{group}")] for group,(name,_) in GROUPS.items()]
                     + [[("‹ Menu","ui:menu")]])

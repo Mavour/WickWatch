@@ -26,6 +26,7 @@ import signal_queue
 import reporting
 import telegram_dashboard
 import settings_menu
+import shadow_signals
 from market_data import book_quote, closed_bar, listed_ticks
 from display import MENU, REASONS, UNHEALTHY, asset_block, range_text, status_text, telegram_alert
 from strategy import Bar, DAY, Decision, Quote, STEP, WEEK, WITA, evaluate, monday
@@ -222,7 +223,7 @@ def telegram_sender(mode="paper"):
         label = f"{mode.upper()} MODE"
         if mode != "paper":
             message = message.replace("PAPER MODE",label)
-        if label not in message:
+        if label not in message and " · SHADOW · " not in message:
             message = f"<b>{label}</b>\n" + message
         result = telegram_call(token, "sendMessage", chat_id=chat, text=message,
                                parse_mode="HTML", disable_web_page_preview="true", **options)
@@ -397,6 +398,7 @@ def database(path):
     db.executescript(settings_store.SCHEMA + atr_guard.SCHEMA + context_log.SCHEMA)
     watchlist.seed(db)
     migrate(db)
+    shadow_signals.migrate(db)
     return db
 
 
@@ -460,7 +462,10 @@ def record(db, symbol, now, decision, last, send, *, bars=(), summary=False, exe
                            "WHERE symbol=? AND week=?", (symbol, week)).fetchone()
         if tuple(map(D, saved)) != decision.levels:
             code = "RANGE_CHANGED"
-    if not summary and code not in UNHEALTHY:
+    if not summary and not signal_queue.monday_enabled(db):
+        with db:
+            shadow_signals.monday_observation(db,symbol,now,decision)
+    if not summary and code not in UNHEALTHY and signal_queue.monday_enabled(db):
         if isinstance(execution, signal_queue.SignalPublisher) and decision.message and code == decision.code:
             with db:
                 if not signal_queue.publish(db, f"{symbol}:{week}", symbol, now, decision):
@@ -511,6 +516,7 @@ def daily_summary(db, send):
               "Skip " + (", ".join(f"{reason} {n}" for reason,n in skips) or "—"),
               f"Worker {'aktif' if now-health.get('worker',0)<=30 else 'stale'}"
               f" · Umur quote {str(age)+'s' if age is not None else '—'}"]
+    lines.append(shadow_signals.daily(db,since,now+1))
     prices = {}
     for symbol, generation in members.items():
         try:
